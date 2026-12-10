@@ -13,6 +13,7 @@ import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { logger } from '../logger.ts';
+import { heicToJpeg, isHeicBuffer } from './heic.ts';
 
 const WEB_VIDEO_CODECS = new Set(['h264', 'vp8', 'vp9', 'av1']);
 const WEB_AUDIO_CODECS = new Set(['aac', 'mp3', 'opus', 'vorbis']);
@@ -111,6 +112,24 @@ export async function makeWebCompatible(file: UploadedFile): Promise<void> {
   const isVideo = file.mimetype.startsWith('video/');
   const isOddImage = file.mimetype.startsWith('image/') && NON_WEB_IMAGES.has(ext);
   if (!isVideo && !isOddImage) return;
+
+  // HEIC/HEIF photos → JPEG (pure JavaScript, works without ffmpeg)
+  if (isOddImage && (ext === '.heic' || ext === '.heif')) {
+    try {
+      const original = fs.readFileSync(file.path);
+      if (isHeicBuffer(original)) {
+        const jpeg = await heicToJpeg(original);
+        if (jpeg) {
+          const out = `${file.path.replace(/\.[^.]+$/, '')}_web.jpg`;
+          fs.writeFileSync(out, jpeg);
+          swapInto(file, out, '.jpg', 'image/jpeg');
+          return;
+        }
+      }
+    } catch (err) {
+      logger.warn('HEIC upload conversion failed, storing original:', err);
+    }
+  }
 
   const ffmpeg = await getFfmpeg();
   if (!ffmpeg) return;

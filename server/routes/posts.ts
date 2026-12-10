@@ -147,6 +147,7 @@ postsRouter.post(
       // Convert formats browsers can't play/show (MKV, AVI, HEVC .mov, HEIC…) into MP4 / JPEG.
       // No-op when ffmpeg isn't installed or the file is already web-friendly.
       await makeWebCompatible(mainFile);
+      if (thumbFile) await makeWebCompatible(thumbFile);
 
       const userId = req.user!.id;
       let mainStorageKey = `posts/${userId}/${mainFile.filename}`;

@@ -1,3 +1,4 @@
+import { normalizeMediaFiles } from '../utils/mediaCompat.ts';
 import React, { useState, useRef, useEffect } from 'react';
 import {
   X,
@@ -108,7 +109,8 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
   };
 
   const processIncomingFiles = async (files: File[]) => {
-    const media = files.filter(
+    // Fix missing MIME types and convert HEIC/HEIF/TIFF to JPEG so every browser can show them
+    const media = (await normalizeMediaFiles(files)).filter(
       (f) => f.type.startsWith('image/') || f.type.startsWith('video/')
     );
     if (media.length === 0) return;
@@ -554,7 +556,7 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                 type="file"
                 ref={fileInputRef}
                 multiple
-                accept="image/*,video/*"
+                accept="image/*,video/*,.heic,.heif,.tif,.tiff,.mkv,.avi,.3gp,.wmv,.flv,.mts,.m2ts,.mpg"
                 className="hidden"
                 onChange={handleFilesSelected}
               />

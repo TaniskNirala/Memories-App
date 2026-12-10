@@ -48,12 +48,6 @@ function isHeicBytes(buf: ArrayBuffer): boolean {
   return ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'mif1', 'msf1'].includes(brand);
 }
 
-let heic2anyPromise: Promise<any> | null = null;
-function loadHeic2any() {
-  heic2anyPromise ??= import('heic2any').then((m: any) => m.default || m);
-  return heic2anyPromise;
-}
-
 async function drawToJpeg(source: Blob): Promise<Blob | null> {
   try {
     const bmp = await createImageBitmap(source);
@@ -68,19 +62,13 @@ async function drawToJpeg(source: Blob): Promise<Blob | null> {
   }
 }
 
-/** Converts any image blob the browser cannot show (HEIC, HEIF, TIFF…) to JPEG. */
+/**
+ * Converts an image blob the browser can't show to JPEG, when the browser itself can decode it
+ * (Safari decodes HEIC). Otherwise returns null and the server converts it on upload.
+ * (A JS HEIC decoder can't run here: the site's security policy blocks eval, which they need.)
+ */
 export async function convertToJpeg(blob: Blob): Promise<Blob | null> {
-  // Safari can decode HEIC natively; try that first (fast, no extra code).
-  const native = await drawToJpeg(blob);
-  if (native) return native;
-  try {
-    const heic2any = await loadHeic2any();
-    const out = await heic2any({ blob, toType: 'image/jpeg', quality: 0.92 });
-    return Array.isArray(out) ? out[0] : out;
-  } catch (err) {
-    console.warn('Image conversion failed', err);
-    return null;
-  }
+  return drawToJpeg(blob);
 }
 
 /**
@@ -121,13 +109,30 @@ export function installImageFallback(): void {
   if (typeof window === 'undefined') return;
   const cache = new Map<string, Promise<string | null>>();
 
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  const fetchWithRetry = async (src: string): Promise<globalThis.Response | null> => {
+    // The server may be waking up or Telegram may be rate-limiting: try a few times before giving up.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt > 0) await sleep(1000 * 2 ** (attempt - 1)); // 1s, 2s, 4s
+      try {
+        const res = await fetch(src, { credentials: 'include', cache: 'no-store' });
+        if (res.ok) return res;
+        if (res.status === 401 || res.status === 403 || res.status === 404) return null;
+      } catch {
+        // network error: retry
+      }
+    }
+    return null;
+  };
+
   const repair = (src: string) => {
     let p = cache.get(src);
     if (!p) {
       p = (async () => {
         try {
-          const res = await fetch(src, { credentials: 'include' });
-          if (!res.ok) return null;
+          const res = await fetchWithRetry(src);
+          if (!res) return null;
           const buf = await res.arrayBuffer();
           const ct = (res.headers.get('content-type') || '').toLowerCase();
           const looksHeic = isHeicBytes(buf) || ct.includes('heic') || ct.includes('heif') || ct.includes('tiff');
@@ -141,6 +146,10 @@ export function installImageFallback(): void {
         }
       })();
       cache.set(src, p);
+      // Don't remember failures forever: a later view should try again
+      p.then((v) => {
+        if (!v) cache.delete(src);
+      });
     }
     return p;
   };

@@ -1,4 +1,5 @@
-import { safeExtension, isAllowedUploadMime, isAllowedMediaName } from '../security/media.ts';
+import { safeExtension, isAllowedUploadMime, isAllowedMediaName, mimeFromName } from '../security/media.ts';
+import { makeWebCompatible } from '../media/transcode.ts';
 import { Router, Response } from 'express';
 import crypto from 'crypto';
 import path from 'path';
@@ -49,6 +50,12 @@ const upload = multer({
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '');
     const extOk = !ext || isAllowedMediaName(file.originalname);
+    // Some phones/PCs send HEIC, MKV etc. as "application/octet-stream" or with no type.
+    // Trust the (allow-listed) extension in that case so the file isn't silently dropped.
+    const byExt = mimeFromName(file.originalname);
+    if (byExt && (!file.mimetype || file.mimetype === 'application/octet-stream' || !isAllowedUploadMime(file.mimetype))) {
+      file.mimetype = byExt;
+    }
     cb(null, extOk && isAllowedUploadMime(file.mimetype));
   },
 });
@@ -136,6 +143,10 @@ postsRouter.post(
           error: `File exceeds the active ${caps.maxFileSizeLabel} limit (${caps.mode}).`,
         });
       }
+
+      // Convert formats browsers can't play/show (MKV, AVI, HEVC .mov, HEIC…) into MP4 / JPEG.
+      // No-op when ffmpeg isn't installed or the file is already web-friendly.
+      await makeWebCompatible(mainFile);
 
       const userId = req.user!.id;
       let mainStorageKey = `posts/${userId}/${mainFile.filename}`;
@@ -1181,4 +1192,3 @@ postsRouter.post('/duplicates/resolve', async (req: AuthenticatedRequest, res) =
 
   res.json({ success: true, message: 'Duplicate photo resolved' });
 });
-

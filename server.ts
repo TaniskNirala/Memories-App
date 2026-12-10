@@ -194,7 +194,11 @@ export async function createApp() {
       dotfiles: 'deny',
       index: false,
       redirect: false,
-      setHeaders: (res) => {
+      setHeaders: (res, filePath) => {
+        // Always send the correct type (express's built-in table misses avif/heic/mkv/3gp…,
+        // and with nosniff a wrong type stops the browser from showing the file).
+        const knownMime = MIME_BY_EXT[path.extname(filePath).toLowerCase()];
+        if (knownMime) res.setHeader('Content-Type', knownMime);
         res.setHeader('Cache-Control', 'private, max-age=3600');
         setUntrustedContentHeaders(res);
         res.setHeader('Content-Disposition', 'inline');

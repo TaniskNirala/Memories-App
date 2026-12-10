@@ -17,6 +17,7 @@ import { startTelegramDeletionWatcher, stopTelegramDeletionWatcher } from './ser
 import { isDeleteProtected } from './server/config.ts';
 import { corsMiddleware, securityHeaders, setUntrustedContentHeaders } from './server/security/http.ts';
 import { MIME_BY_EXT, isAllowedMediaName } from './server/security/media.ts';
+import { isHeicName, serveHeicAsJpeg } from './server/media/heic.ts';
 import { canAccessStorageKey, canAccessTelegramMessage, normaliseKey } from './server/security/mediaAccess.ts';
 
 // Routers
@@ -206,6 +207,26 @@ export async function createApp() {
     })
   );
 
+  /** Loads a stored file's bytes from whichever backend holds it (used for HEIC → JPEG). */
+  const loadStoredBytes = async (key: string): Promise<Buffer | null> => {
+    try {
+      const storage = getStorageAdapter();
+      if (storage.getObject) {
+        const obj = await storage.getObject(key);
+        if (obj?.data?.length) return obj.data;
+      }
+    } catch (err) {
+      logger.warn('Could not load stored file for conversion:', errMessage(err) || err);
+    }
+    try {
+      const p = localStorageAdapter.getFilePath(key);
+      if (fs.existsSync(p)) return fs.readFileSync(p);
+    } catch {
+      // not on disk
+    }
+    return null;
+  };
+
   // NotaForge-style direct Telegram MTProto media streaming endpoint (clean filename path for HTML5 <video> seeking)
   const handleDirectTelegramFile = async (req: express.Request, res: express.Response) => {
     try {
@@ -217,6 +238,11 @@ export async function createApp() {
       const storageKey = `tgmsg:${msgId}/${rawName}`;
 
       setUntrustedContentHeaders(res);
+
+      // HEIC photos: browsers (except Safari) can't show them, so send a JPEG instead
+      if (isHeicName(storageKey) && req.query.raw !== '1') {
+        if (await serveHeicAsJpeg(storageKey, () => loadStoredBytes(storageKey), req, res)) return;
+      }
 
       const storage = getStorageAdapter();
       if (storage.streamToResponse) {
@@ -251,6 +277,11 @@ export async function createApp() {
       const cleanKey = normaliseKey(rawKey);
       if (!cleanKey || cleanKey.includes('..')) {
         return res.status(400).json({ error: 'Invalid key' });
+      }
+
+      // HEIC photos: browsers (except Safari) can't show them, so send a JPEG instead
+      if (isHeicName(cleanKey) && req.query.raw !== '1') {
+        if (await serveHeicAsJpeg(cleanKey, () => loadStoredBytes(cleanKey), req, res)) return;
       }
 
       // 0. Route Telegram keys (tg:<file_id>/... and tgmsg:<msg_id>/...) with full HTTP 206 Range support

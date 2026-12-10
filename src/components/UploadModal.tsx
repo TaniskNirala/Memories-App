@@ -1,3 +1,4 @@
+import { normalizeMediaFiles } from '../utils/mediaCompat.ts';
 import React, { useState, useRef, useEffect } from 'react';
 import { X, Upload, CheckCircle2, AlertCircle, RefreshCw, Calendar, Users, Sparkles, Crop, Copy, Layers, Images, Play } from 'lucide-react';
 import exifr from 'exifr';
@@ -237,9 +238,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   };
 
   const processIncomingFiles = async (filesArray: File[]) => {
-    const mediaFiles = filesArray.filter(
-      (f) => f.type.startsWith('image/') || f.type.startsWith('video/') || f.type.startsWith('audio/')
-    );
+    // Fix missing MIME types and convert HEIC/HEIF/TIFF to JPEG so every browser can show them
+    const mediaFiles = await normalizeMediaFiles(filesArray);
     if (mediaFiles.length === 0) return;
 
     let validFiles = mediaFiles;
@@ -688,7 +688,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               type="file"
               ref={fileInputRef}
               multiple
-              accept="image/*,video/*,audio/*"
+              accept="image/*,video/*,audio/*,.heic,.heif,.tif,.tiff,.mkv,.avi,.3gp,.wmv,.flv,.mts,.m2ts,.mpg"
               className="hidden"
               onChange={handleFilesSelected}
             />

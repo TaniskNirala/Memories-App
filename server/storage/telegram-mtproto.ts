@@ -5,40 +5,25 @@ import { TelegramClient, Api } from 'telegram';
 import { StringSession } from 'telegram/sessions/index.js';
 import { CustomFile } from 'telegram/client/uploads.js';
 import bigInt from 'big-integer';
+import { MIME_BY_EXT as SHARED_MIME_BY_EXT } from '../security/media.ts';
 
 const DOC_TTL_MS = 20 * 60 * 1000;
 const DOC_CACHE_MAX = 500;
 const CHUNK_SIZE = 512 * 1024; // 512 KB aligned MTProto chunk size
 const OPEN_RANGE_CAP = 16 * 1024 * 1024; // 16 MB cap per open-ended range request
 
-const MIME_BY_EXT: Record<string, string> = {
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  png: 'image/png',
-  webp: 'image/webp',
-  gif: 'image/gif',
-  heic: 'image/heic',
-  svg: 'image/svg+xml',
-  mp4: 'video/mp4',
-  webm: 'video/webm',
-  ogv: 'video/ogg',
-  mov: 'video/quicktime',
-  m4v: 'video/x-m4v',
-  avi: 'video/x-msvideo',
-  mkv: 'video/x-matroska',
-  mp3: 'audio/mpeg',
-  m4a: 'audio/mp4',
-  wav: 'audio/wav',
-  ogg: 'audio/ogg',
-  pdf: 'application/pdf',
-};
+const MIME_BY_EXT: Record<string, string> = Object.fromEntries(
+  Object.entries(SHARED_MIME_BY_EXT).map(([ext, mime]) => [ext.slice(1), mime])
+);
 
 export function resolveMimeType(upstreamMime: string | undefined | null, fileName: string): string {
-  if (upstreamMime && upstreamMime !== 'application/octet-stream') {
-    return upstreamMime;
-  }
   const ext = fileName.split('.').pop()?.toLowerCase() || '';
-  return MIME_BY_EXT[ext] || upstreamMime || 'application/octet-stream';
+  const byExt = MIME_BY_EXT[ext];
+  // Telegram often reports media as octet-stream or a generic type; with nosniff that makes
+  // browsers refuse to show the image, so prefer the type implied by the extension.
+  if (byExt) return byExt;
+  if (upstreamMime && upstreamMime !== 'application/octet-stream') return upstreamMime;
+  return 'application/octet-stream';
 }
 
 export function sanitizeFileName(raw: string): string {

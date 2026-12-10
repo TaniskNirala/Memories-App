@@ -466,6 +466,24 @@ async function startServer() {
       res.sendFile(distIndexHtml);
     });
   } else {
+    // Evict any stale dev service worker registered by older builds so the preview always loads fresh UI
+    app.get(['/dev-sw.js', '/sw.js'], (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.send(
+        `self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (e) => {
+  e.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((k) => caches.delete(k)));
+    await self.registration.unregister();
+    const clients = await self.clients.matchAll({ type: 'window' });
+    for (const c of clients) c.navigate(c.url);
+  })());
+});`
+      );
+    });
+
     // Mount Vite middleware in development mode
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

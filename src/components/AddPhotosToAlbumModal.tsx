@@ -1,4 +1,11 @@
-import { normalizeMediaFiles } from '../utils/mediaCompat.ts';
+import {
+  ALL_MEDIA_ACCEPT,
+  extOf,
+  fetchServerPreviewUrl,
+  needsServerPreview,
+  normalizeMediaFiles,
+  willNeedServerConversion,
+} from '../utils/mediaCompat.ts';
 import React, { useState, useRef, useEffect } from 'react';
 import {
   X,
@@ -11,6 +18,7 @@ import {
   Sparkles,
   Check,
   Play,
+  Music,
 } from 'lucide-react';
 import exifr from 'exifr';
 import { apiFetch } from '../context/AuthContext.tsx';
@@ -39,6 +47,8 @@ interface QueuedItem {
   detectedDate?: string;
   thumbBlob?: Blob;
   hasImagePreview?: boolean;
+  previewPending?: boolean;
+  needsConversion?: boolean;
 }
 
 export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
@@ -51,6 +61,8 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
   const [queue, setQueue] = useState<QueuedItem[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadPhaseLabel, setUploadPhaseLabel] = useState('Uploading to event…');
+  const [isConvertingPhase, setIsConvertingPhase] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
   const [storageCaps, setStorageCaps] = useState<StorageCapabilitiesResponse | null>(null);
@@ -109,9 +121,9 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
   };
 
   const processIncomingFiles = async (files: File[]) => {
-    // Fix missing MIME types and convert HEIC/HEIF/TIFF to JPEG so every browser can show them
+    // Fix missing MIME types and convert HEIC/HEIF/TIFF to JPEG where natively supported
     const media = (await normalizeMediaFiles(files)).filter(
-      (f) => f.type.startsWith('image/') || f.type.startsWith('video/')
+      (f) => f.type.startsWith('image/') || f.type.startsWith('video/') || f.type.startsWith('audio/')
     );
     if (media.length === 0) return;
 
@@ -127,12 +139,17 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
     }
     if (valid.length === 0) return;
 
-    const newItems: QueuedItem[] = valid.map((f) => ({
-      id: crypto.randomUUID(),
-      file: f,
-      previewUrl: URL.createObjectURL(f),
-      hasImagePreview: f.type.startsWith('image/'),
-    }));
+    const newItems: QueuedItem[] = valid.map((f) => {
+      const serverPreview = needsServerPreview(f);
+      return {
+        id: crypto.randomUUID(),
+        file: f,
+        previewUrl: serverPreview ? '' : URL.createObjectURL(f),
+        hasImagePreview: f.type.startsWith('image/') && !serverPreview,
+        previewPending: serverPreview,
+        needsConversion: willNeedServerConversion(f),
+      };
+    });
 
     setQueue((prev) => [...prev, ...newItems]);
 
@@ -144,6 +161,16 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
             prev.map((item) =>
               item.id === qItem.id
                 ? { ...item, previewUrl: thumb.previewUrl, thumbBlob: thumb.thumbBlob, hasImagePreview: true }
+                : item
+            )
+          );
+        });
+      } else if (qItem.previewPending) {
+        fetchServerPreviewUrl(qItem.file).then((url) => {
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === qItem.id
+                ? { ...item, previewUrl: url || item.previewUrl, hasImagePreview: Boolean(url), previewPending: false }
                 : item
             )
           );
@@ -321,7 +348,8 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
 
       img.onerror = () => {
         URL.revokeObjectURL(objectUrl);
-        resolve({ mainBlob: file, thumbBlob: file, width: 1200, height: 800 });
+        // Never send undecodable raw HEIC/TIFF/RAW bytes as thumbBlob; let server generate JPEG thumb
+        resolve({ mainBlob: file, thumbBlob: undefined, width: 1200, height: 800 });
       };
 
       img.src = objectUrl;
@@ -332,7 +360,9 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
     if (queue.length === 0 || isProcessing) return;
     setIsProcessing(true);
     setErrorMessage(null);
-    setUploadProgress(10);
+    setUploadProgress(5);
+    setIsConvertingPhase(false);
+    setUploadPhaseLabel('Preparing files…');
 
     try {
       // 1. Process and prepare Blobs
@@ -341,10 +371,10 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
         const item = queue[i];
         const res = await prepareBlobs(item.file, item.thumbBlob);
         preparedList.push({ ...res, file: item.file });
-        setUploadProgress(10 + Math.round(((i + 1) / queue.length) * 20));
+        setUploadProgress(5 + Math.round(((i + 1) / queue.length) * 15));
       }
 
-      // 2. Upload blobs via direct multipart upload with live two-phase progress
+      // 2. Upload blobs via direct multipart upload with live conversion & storage progress
       const uploadedFilesInfo = [];
       for (let i = 0; i < preparedList.length; i++) {
         const item = preparedList[i];
@@ -363,24 +393,38 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
         formData.append('height', String(item.height || 800));
 
         const data = await uploadFileWithProgress(formData, {
-          useTwoPhaseSse: storageCaps?.backend === 'telegram',
-          onProgress: (pct) => {
-            const overall = 20 + Math.round(((i + pct / 100) / preparedList.length) * 70);
-            setUploadProgress(Math.min(95, overall));
+          useTwoPhaseSse: true,
+          expectConversion: willNeedServerConversion(item.file),
+          onProgress: (pct, phase, info) => {
+            const overall = 20 + Math.round(((i + pct / 100) / preparedList.length) * 75);
+            setUploadProgress(Math.min(96, overall));
+            setIsConvertingPhase(phase === 'converting');
+            setUploadPhaseLabel(
+              info?.label ||
+                (phase === 'converting'
+                  ? `Converting ${item.file.name} for web…`
+                  : `Uploading ${i + 1} of ${preparedList.length}…`)
+            );
           },
         });
 
         uploadedFilesInfo.push({
           storageKey: data.storageKey,
           thumbKey: data.thumbKey || data.storageKey,
-          fileType: data.fileType || (item.file.type.startsWith('video/') ? 'video' : 'photo'),
+          fileType:
+            data.fileType ||
+            (item.file.type.startsWith('video/')
+              ? 'video'
+              : item.file.type.startsWith('audio/')
+              ? 'audio'
+              : 'photo'),
           fileSize: data.fileSize || item.mainBlob.size,
           mimeType: data.mimeType || item.file.type || 'image/jpeg',
           width: data.width || item.width,
           height: data.height || item.height,
         });
 
-        setUploadProgress(20 + Math.round(((i + 1) / preparedList.length) * 70));
+        setUploadProgress(20 + Math.round(((i + 1) / preparedList.length) * 75));
       }
 
       // 4. Register to target
@@ -556,7 +600,7 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                 type="file"
                 ref={fileInputRef}
                 multiple
-                accept="image/*,video/*,.heic,.heif,.tif,.tiff,.mkv,.avi,.3gp,.wmv,.flv,.mts,.m2ts,.mpg"
+                accept={ALL_MEDIA_ACCEPT}
                 className="hidden"
                 onChange={handleFilesSelected}
               />
@@ -585,12 +629,12 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                 </div>
                 <div>
                   <p className="text-xs sm:text-sm font-bold text-[var(--text-primary)]">
-                    {isDragOver ? 'Drop photos to add!' : 'Drag & drop photos here, or click to browse'}
+                    {isDragOver ? 'Drop files to add!' : 'Drag & drop photos or videos here, or click to browse'}
                   </p>
                   <p className="text-[11px] text-[var(--text-muted)] mt-0.5">
                     {storageCaps
-                      ? `Original quality preserved • Up to ${storageCaps.maxFileSizeLabel} per file`
-                      : 'Ultra-HD 4K quality preserved • Direct addition to this event'}
+                      ? `All photo, RAW, video & audio formats • Up to ${storageCaps.maxFileSizeLabel} per file`
+                      : 'All photo, RAW, video & audio formats • Auto-converts HEIC & HEVC'}
                   </p>
                 </div>
               </div>
@@ -600,7 +644,7 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                 <div className="space-y-2">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-semibold text-[var(--text-secondary)] flex items-center gap-1.5">
-                      New Photos to Add ({queue.length})
+                      New Media to Add ({queue.length})
                       <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-500 border border-amber-500/20 font-medium">
                         <Sparkles className="w-2.5 h-2.5 inline mr-0.5" /> 4K Ultra-HD
                       </span>
@@ -616,12 +660,19 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                   </div>
 
                   <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 max-h-48 overflow-y-auto p-1">
-                    {queue.map((item, idx) => (
+                    {queue.map((item, idx) => {
+                      const extLabel = extOf(item.file.name).toUpperCase() || 'MEDIA';
+                      return (
                       <div
                         key={item.id}
                         className="relative aspect-square rounded-xl overflow-hidden bg-neutral-900 border border-[var(--border-color)] group shadow-xs"
                       >
-                        {item.file.type.startsWith('video/') && !item.hasImagePreview ? (
+                        {item.file.type.startsWith('audio/') ? (
+                          <div className="w-full h-full flex flex-col items-center justify-center bg-neutral-900 text-amber-400 p-1.5 text-center gap-1">
+                            <Music className="w-5 h-5" />
+                            <span className="text-[8.5px] font-mono text-white/80 line-clamp-1">{item.file.name}</span>
+                          </div>
+                        ) : item.file.type.startsWith('video/') && !item.hasImagePreview ? (
                           <video
                             src={item.previewUrl}
                             muted
@@ -629,12 +680,21 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                             preload="metadata"
                             className="w-full h-full object-cover"
                           />
-                        ) : (
+                        ) : item.hasImagePreview && item.previewUrl ? (
                           <img
                             src={item.previewUrl}
                             alt="Thumbnail"
                             className="w-full h-full object-cover"
                           />
+                        ) : (
+                          <div className="w-full h-full flex flex-col items-center justify-center bg-neutral-900 text-amber-300 p-1 text-center gap-0.5">
+                            {item.previewPending ? (
+                              <RefreshCw className="w-4 h-4 animate-spin text-amber-400" />
+                            ) : (
+                              <Sparkles className="w-4 h-4 text-amber-400" />
+                            )}
+                            <span className="text-[9px] font-mono text-white">{extLabel}</span>
+                          </div>
                         )}
                         <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/70 text-[9px] font-mono text-white flex items-center gap-0.5">
                           {item.file.type.startsWith('video/') && <Play className="w-2.5 h-2.5 fill-current text-amber-400" />}
@@ -650,22 +710,40 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                           </button>
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
 
-              {/* Progress bar */}
+              {/* Live Conversion / Upload Progress bar */}
               {isProcessing && (
-                <div className="space-y-1.5 pt-2">
-                  <div className="flex justify-between text-[11px] text-[var(--text-muted)] font-mono">
-                    <span>Optimizing and uploading to event...</span>
-                    <span>{uploadProgress}%</span>
+                <div
+                  className={`space-y-1.5 p-3 rounded-xl border ${
+                    isConvertingPhase
+                      ? 'bg-amber-500/10 border-amber-500/35'
+                      : 'bg-[var(--bg-surface)] border-[var(--border-color)]'
+                  }`}
+                >
+                  <div className="flex justify-between items-center gap-2 text-[11px] text-[var(--text-primary)] font-medium">
+                    <span className="flex items-center gap-1.5 truncate">
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 shrink-0 animate-spin ${
+                          isConvertingPhase ? 'text-amber-500' : 'text-[var(--accent-coral)]'
+                        }`}
+                      />
+                      <span className="truncate">{uploadPhaseLabel}</span>
+                    </span>
+                    <span className="font-mono font-bold shrink-0">{uploadProgress}%</span>
                   </div>
                   <div className="w-full h-2 rounded-full bg-[var(--bg-surface-elevated)] overflow-hidden">
                     <div
-                      className="h-full bg-gradient-to-r from-amber-500 to-rose-500 transition-all duration-200"
-                      style={{ width: `${uploadProgress}%` }}
+                      className={`h-full transition-all duration-200 ${
+                        isConvertingPhase
+                          ? 'bg-gradient-to-r from-amber-400 via-amber-500 to-orange-500'
+                          : 'bg-gradient-to-r from-amber-500 to-rose-500'
+                      }`}
+                      style={{ width: `${Math.max(4, uploadProgress)}%` }}
                     />
                   </div>
                 </div>
@@ -749,12 +827,12 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
               {isProcessing ? (
                 <>
                   <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  <span>Uploading to Event...</span>
+                  <span>{isConvertingPhase ? 'Converting…' : 'Uploading to Event…'}</span>
                 </>
               ) : (
                 <>
                   <Plus className="w-3.5 h-3.5" />
-                  <span>Add {queue.length > 0 ? `${queue.length} Photos` : 'to Event'}</span>
+                  <span>Add {queue.length > 0 ? `${queue.length} Item${queue.length === 1 ? '' : 's'}` : 'to Event'}</span>
                 </>
               )}
             </button>

@@ -25,6 +25,8 @@ import {
   Play,
   Image as ImageIcon,
   CircleUser,
+  RefreshCw,
+  Music,
 } from 'lucide-react';
 import { FeedItem, Group } from '../types/index.ts';
 import { useAuth, apiFetch } from '../context/AuthContext.tsx';
@@ -36,6 +38,7 @@ import { CaptionSuggestionsModal } from './CaptionSuggestionsModal.tsx';
 import { CircleImageEditorModal, CircleImageKind } from './CircleImageEditorModal.tsx';
 import { Avatar } from './ui/kit.tsx';
 import { isVideoMedia, isAudioMedia, getVideoPosterUrl } from '../utils/videoThumbnail.ts';
+import { withCompatParam, isNonWebMediaUrl, triggerVideoCompatFallback } from '../utils/mediaCompat.ts';
 
 interface MediaViewerModalProps {
   item: FeedItem | null;
@@ -91,6 +94,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   const [postEventPlace, setPostEventPlace] = useState('');
   const [isConvertingPost, setIsConvertingPost] = useState(false);
   const [isDeleteProtected, setIsDeleteProtected] = useState(true);
+  const [convertingNotice, setConvertingNotice] = useState<{ label: string; pct: number } | null>(null);
 
   useEffect(() => {
     apiFetch('/api/config')
@@ -146,6 +150,41 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     setPan({ x: 0, y: 0 });
     setIsDragging(false);
   }, [fileIndex, item, viewMode]);
+
+  // Show an on-the-fly conversion progress indicator when opening legacy non-web media
+  const activeFileForEffect =
+    item && item.type === 'single_post' ? (item.files?.[fileIndex] || item.files?.[0]) : undefined;
+  const activeFileIdForEffect = activeFileForEffect?.id || activeFileForEffect?.viewUrl || '';
+  const isExpandedView = viewMode === 'expanded' || (item?.type === 'single_post' && (item.files?.length || 0) <= 1);
+
+  useEffect(() => {
+    if (!isOpen || !isExpandedView || !activeFileForEffect) {
+      setConvertingNotice(null);
+      return;
+    }
+    if (isNonWebMediaUrl(activeFileForEffect.viewUrl)) {
+      const label = isVideoMedia(activeFileForEffect)
+        ? 'Converting video for your browser…'
+        : isAudioMedia(activeFileForEffect)
+          ? 'Converting audio for your browser…'
+          : 'Converting photo for your browser…';
+      setConvertingNotice({ label, pct: 12 });
+    } else {
+      setConvertingNotice(null);
+    }
+  }, [isOpen, isExpandedView, activeFileIdForEffect]);
+
+  useEffect(() => {
+    if (!convertingNotice) return;
+    const timer = window.setInterval(() => {
+      setConvertingNotice((prev) => {
+        if (!prev) return null;
+        const next = Math.min(92, prev.pct + Math.max(1, Math.round((92 - prev.pct) * 0.14)));
+        return { ...prev, pct: next };
+      });
+    }, 260);
+    return () => window.clearInterval(timer);
+  }, [Boolean(convertingNotice)]);
 
   // Gesture listener via @use-gesture/react for pinch-to-zoom, pan drag, and scroll-to-zoom
   useGesture(
@@ -772,13 +811,26 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                   }}
                   className="group relative aspect-square rounded-2xl overflow-hidden bg-neutral-900 border border-white/10 hover:border-amber-400/80 cursor-pointer shadow-lg transition-all duration-300 hover:scale-[1.03] hover:shadow-amber-500/10"
                 >
-                  {isVideoMedia(file) ? (
+                  {isAudioMedia(file) ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-neutral-800 to-neutral-950 text-amber-400 p-2 text-center gap-1">
+                      <Music className="w-6 h-6" />
+                      <span className="text-[10px] font-semibold text-white/80 uppercase tracking-wider">Audio</span>
+                    </div>
+                  ) : isVideoMedia(file) ? (
                     <>
                       {getVideoPosterUrl(file) ? (
                         <img
                           src={getVideoPosterUrl(file)}
                           alt={`${item.caption || 'Video'} ${idx + 1}`}
                           referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            const target = e.currentTarget;
+                            if (!target.dataset.compatTried) {
+                              target.dataset.compatTried = '1';
+                              const compat = withCompatParam(target.currentSrc || target.src);
+                              if (compat && compat !== (target.currentSrc || target.src)) target.src = compat;
+                            }
+                          }}
                           className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
                         />
                       ) : (
@@ -787,6 +839,10 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                           muted
                           playsInline
                           preload="metadata"
+                          onError={(e) => triggerVideoCompatFallback(e.currentTarget)}
+                          onLoadedMetadata={(e) => {
+                            if (e.currentTarget.videoWidth === 0) triggerVideoCompatFallback(e.currentTarget);
+                          }}
                           className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
                         />
                       )}
@@ -805,9 +861,20 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                       referrerPolicy="no-referrer"
                       onError={(e) => {
                         const target = e.currentTarget;
-                        if (!target.dataset.triedFallback && (file.thumbKey || file.storageKey)) {
-                          target.dataset.triedFallback = 'true';
-                          target.src = `/api/storage/view?key=${encodeURIComponent(file.thumbKey || file.storageKey || '')}`;
+                        const stage = target.dataset.triedFallback || '0';
+                        if (stage === '0') {
+                          const compat = withCompatParam(target.currentSrc || target.src);
+                          if (compat && compat !== (target.currentSrc || target.src)) {
+                            target.dataset.triedFallback = '1';
+                            target.src = compat;
+                            return;
+                          }
+                        }
+                        if ((stage === '0' || stage === '1') && (file.storageKey || file.thumbKey)) {
+                          target.dataset.triedFallback = '2';
+                          target.src = withCompatParam(
+                            `/api/storage/view?key=${encodeURIComponent(file.storageKey || file.thumbKey || '')}`
+                          );
                         }
                       }}
                       className="w-full h-full object-cover transition-transform duration-300 sm:group-hover:scale-105"
@@ -816,7 +883,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
 
                   {/* Corner Badge */}
                   <div className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-black/75 text-white text-[10px] font-mono border border-white/10">
-                    {isVideoMedia(file) ? `VIDEO #${idx + 1}` : `#${idx + 1}`}
+                    {isAudioMedia(file) ? `AUDIO #${idx + 1}` : isVideoMedia(file) ? `VIDEO #${idx + 1}` : `#${idx + 1}`}
                   </div>
                   {file.tgDeleted && <TgDeletedBadge compact />}
 
@@ -942,6 +1009,24 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                 autoPlay
                 playsInline
                 preload="metadata"
+                onCanPlay={() => setConvertingNotice(null)}
+                onLoadedData={() => setConvertingNotice(null)}
+                onLoadedMetadata={(e) => {
+                  if (e.currentTarget.videoWidth === 0) {
+                    if (triggerVideoCompatFallback(e.currentTarget)) {
+                      setConvertingNotice({ label: 'Converting video for your browser…', pct: 15 });
+                    }
+                  } else {
+                    setConvertingNotice(null);
+                  }
+                }}
+                onError={(e) => {
+                  if (triggerVideoCompatFallback(e.currentTarget)) {
+                    setConvertingNotice({ label: 'Converting video for your browser…', pct: 15 });
+                  } else {
+                    setConvertingNotice(null);
+                  }
+                }}
                 style={{ maxHeight: '75vh', maxWidth: '92vw' }}
                 className="w-auto h-auto max-w-full max-h-[75vh] rounded-xl shadow-2xl bg-black"
               />
@@ -955,6 +1040,21 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                   src={currentFile.viewUrl}
                   controls
                   autoPlay
+                  onCanPlay={() => setConvertingNotice(null)}
+                  onError={(e) => {
+                    const el = e.currentTarget;
+                    if (!el.dataset.compatTried) {
+                      const compat = withCompatParam(el.currentSrc || el.src);
+                      if (compat && compat !== (el.currentSrc || el.src)) {
+                        el.dataset.compatTried = '1';
+                        setConvertingNotice({ label: 'Converting audio for your browser…', pct: 15 });
+                        el.src = compat;
+                        el.load();
+                        return;
+                      }
+                    }
+                    setConvertingNotice(null);
+                  }}
                   className="w-full"
                 />
               </div>
@@ -973,12 +1073,28 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                   alt={item.caption || 'Memory view'}
                   referrerPolicy="no-referrer"
                   draggable={false}
+                  onLoad={() => setConvertingNotice(null)}
                   onError={(e) => {
                     const target = e.currentTarget;
-                    if (!target.dataset.triedFallback && currentFile.storageKey) {
-                      target.dataset.triedFallback = 'true';
-                      target.src = `/api/storage/view?key=${encodeURIComponent(currentFile.storageKey)}`;
+                    const stage = target.dataset.triedFallback || '0';
+                    if (stage === '0') {
+                      const compat = withCompatParam(target.currentSrc || target.src);
+                      if (compat && compat !== (target.currentSrc || target.src)) {
+                        target.dataset.triedFallback = '1';
+                        setConvertingNotice({ label: 'Converting photo for your browser…', pct: 18 });
+                        target.src = compat;
+                        return;
+                      }
                     }
+                    if ((stage === '0' || stage === '1') && currentFile.storageKey) {
+                      target.dataset.triedFallback = '2';
+                      setConvertingNotice({ label: 'Converting photo for your browser…', pct: 30 });
+                      target.src = withCompatParam(
+                        `/api/storage/view?key=${encodeURIComponent(currentFile.storageKey)}`
+                      );
+                      return;
+                    }
+                    setConvertingNotice(null);
                   }}
                   style={{
                     transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
@@ -1001,6 +1117,34 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                   <span>Double-click to reset</span>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* On-the-fly conversion progress bar */}
+          {convertingNotice && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-40 w-[260px] max-w-[85vw] rounded-2xl border border-amber-400/35 bg-black/85 backdrop-blur-md px-4 py-3.5 text-white shadow-2xl space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="flex items-center gap-2 font-semibold text-amber-200 truncate">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-400 shrink-0" />
+                  <span className="truncate">{convertingNotice.label}</span>
+                </span>
+                <span className="font-mono text-[11px] font-bold text-amber-300 shrink-0">
+                  {convertingNotice.pct}%
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-amber-400 to-orange-400 transition-all duration-200"
+                  style={{ width: `${Math.max(8, Math.min(100, convertingNotice.pct))}%` }}
+                />
+              </div>
+              <p className="text-[10px] text-white/60 text-center">
+                Converting to a browser-friendly format once — future views are instant.
+              </p>
             </div>
           )}
 

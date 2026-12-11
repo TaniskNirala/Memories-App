@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { X, Calendar, MapPin, Users, Plus, Check, Trash2, Eye, EyeOff, Sparkles, Shield, AlertTriangle, Play } from 'lucide-react';
+import { X, Calendar, MapPin, Users, Plus, Check, Trash2, Eye, EyeOff, Sparkles, Shield, AlertTriangle, Play, Music } from 'lucide-react';
 import { EventAttendee, EventNote, Group, FeedItem } from '../types/index.ts';
 import { useAuth, apiFetch } from '../context/AuthContext.tsx';
 import { AddPhotosToAlbumModal } from './AddPhotosToAlbumModal.tsx';
 import { ViewingPermissionsModal } from './ViewingPermissionsModal.tsx';
-import { isVideoMedia, getVideoPosterUrl } from '../utils/videoThumbnail.ts';
+import { isVideoMedia, isAudioMedia, getVideoPosterUrl } from '../utils/videoThumbnail.ts';
+import { withCompatParam, triggerVideoCompatFallback } from '../utils/mediaCompat.ts';
 import { TgDeletedBadge } from './TgDeletedBadge.tsx';
 import { Avatar } from './ui/kit.tsx';
 import { useFeedback } from './ui/Feedback.tsx';
@@ -556,13 +557,26 @@ export const CollectionDetailModal: React.FC<CollectionDetailModalProps> = ({
                   }
                   className="relative aspect-square rounded-xl overflow-hidden bg-neutral-900 cursor-pointer group border border-[var(--border-subtle)] hover:border-[var(--accent-coral)] transition"
                 >
-                  {isVideoMedia(item) ? (
+                  {isAudioMedia(item) ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-neutral-800 to-neutral-950 text-amber-400 p-2 text-center gap-1">
+                      <Music className="w-6 h-6" />
+                      <span className="text-[9px] font-semibold text-white/80 uppercase tracking-wider">Audio</span>
+                    </div>
+                  ) : isVideoMedia(item) ? (
                     <>
                       {getVideoPosterUrl(item) ? (
                         <img
                           src={getVideoPosterUrl(item)}
                           alt={item.caption || 'Event video'}
                           referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            const target = e.currentTarget;
+                            if (!target.dataset.compatTried) {
+                              target.dataset.compatTried = '1';
+                              const compat = withCompatParam(target.currentSrc || target.src);
+                              if (compat && compat !== (target.currentSrc || target.src)) target.src = compat;
+                            }
+                          }}
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
                         />
                       ) : (
@@ -571,6 +585,10 @@ export const CollectionDetailModal: React.FC<CollectionDetailModalProps> = ({
                           muted
                           playsInline
                           preload="metadata"
+                          onError={(e) => triggerVideoCompatFallback(e.currentTarget)}
+                          onLoadedMetadata={(e) => {
+                            if (e.currentTarget.videoWidth === 0) triggerVideoCompatFallback(e.currentTarget);
+                          }}
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
                         />
                       )}
@@ -590,16 +608,30 @@ export const CollectionDetailModal: React.FC<CollectionDetailModalProps> = ({
                       onError={(e) => {
                         const target = e.currentTarget;
                         const stage = target.dataset.fallbackStage || '0';
+                        const currentSrc = target.currentSrc || target.src;
+                        const fullKey = item.storageKey;
                         const key = item.thumbKey || item.storageKey;
-                        if (stage === '0' && key) {
-                          target.dataset.fallbackStage = '1';
-                          target.src = `/api/storage/view?key=${encodeURIComponent(key)}`;
-                        } else if (stage === '1' && key) {
+                        if (stage === '0' && currentSrc && !currentSrc.startsWith('data:')) {
+                          const compat = withCompatParam(currentSrc);
+                          if (compat && compat !== currentSrc) {
+                            target.dataset.fallbackStage = '1';
+                            target.src = compat;
+                            return;
+                          }
+                        }
+                        if ((stage === '0' || stage === '1') && fullKey) {
                           target.dataset.fallbackStage = '2';
-                          const clean = key.replace(/^[/\\]+/, '').replace(/^uploads[/\\]+/, '');
-                          target.src = `/uploads/${clean}`;
-                        } else if (stage !== '3') {
+                          target.src = withCompatParam(`/api/storage/view?key=${encodeURIComponent(fullKey)}`);
+                          return;
+                        }
+                        if ((stage === '0' || stage === '1' || stage === '2') && key && !key.startsWith('tg:') && !key.startsWith('tgmsg:')) {
                           target.dataset.fallbackStage = '3';
+                          const clean = key.replace(/^[/\\]+/, '').replace(/^uploads[/\\]+/, '');
+                          target.src = withCompatParam(`/uploads/${clean}`);
+                          return;
+                        }
+                        if (stage !== '4') {
+                          target.dataset.fallbackStage = '4';
                           target.src =
                             'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400" viewBox="0 0 400 400"><rect width="100%" height="100%" fill="%23181829"/><circle cx="200" cy="180" r="30" fill="%23f59e0b" opacity="0.2"/><path d="M180 200 L200 160 L220 200 Z" fill="%23f59e0b" opacity="0.8"/><circle cx="220" cy="160" r="6" fill="%23f43f5e" opacity="0.8"/></svg>';
                         }

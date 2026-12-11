@@ -17,6 +17,7 @@ import {
   sanitizeFileName,
   parseTelegramServerUrl,
 } from './telegram-mtproto.ts';
+import { needsImageConversion, readFileHeader, serveImageAsJpeg } from '../media/heic.ts';
 
 const OFFICIAL_BOT_API_BASE = 'https://api.telegram.org';
 const BOT_API_LANE_THRESHOLD = 15 * 1024 * 1024; // 15 MB (NotaForge dual-lane split, safely below 20 MB getFile limit)
@@ -527,10 +528,26 @@ export class TelegramStorageAdapter implements StorageAdapter {
     const parsed = parseTelegramKey(storageKey);
     if (!parsed) return false;
 
+    const allowConvert = req.query.raw !== '1';
+    const forceCompat = req.query.compat === '1';
+
     // 1. Check local disk cache first for instant repeat delivery
     try {
       const cachePath = this.getLocalCachePath(storageKey);
       if (fs.existsSync(cachePath)) {
+        if (allowConvert) {
+          const hdr = readFileHeader(cachePath, 64);
+          if (hdr && needsImageConversion(hdr, parsed.fileName, forceCompat)) {
+            const converted = await serveImageAsJpeg(
+              storageKey,
+              async () => fs.readFileSync(cachePath),
+              req,
+              res,
+              { forceCompat, fileName: parsed.fileName }
+            );
+            if (converted) return true;
+          }
+        }
         return this.streamLocalFileWithRange(cachePath, parsed.fileName, req, res);
       }
     } catch {}
@@ -546,6 +563,19 @@ export class TelegramStorageAdapter implements StorageAdapter {
 
     // Support co-located self-hosted Local Bot API Server (`--local` returns an absolute path on disk)
     if (this.isCustomBotApi && path.isAbsolute(filePath) && fs.existsSync(filePath)) {
+      if (allowConvert) {
+        const hdr = readFileHeader(filePath, 64);
+        if (hdr && needsImageConversion(hdr, parsed.fileName, forceCompat)) {
+          const converted = await serveImageAsJpeg(
+            storageKey,
+            async () => fs.readFileSync(filePath!),
+            req,
+            res,
+            { forceCompat, fileName: parsed.fileName }
+          );
+          if (converted) return true;
+        }
+      }
       return this.streamLocalFileWithRange(filePath, parsed.fileName, req, res);
     }
 
@@ -574,6 +604,79 @@ export class TelegramStorageAdapter implements StorageAdapter {
     const contentLengthHeader = fileRes.headers.get('content-length');
     const contentLength = contentLengthHeader ? parseInt(contentLengthHeader, 10) : 0;
 
+    if (req.method === 'HEAD' || !fileRes.body) {
+      res.status(fileRes.status);
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(parsed.fileName)}`);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Accept-Ranges', fileRes.headers.get('accept-ranges') || 'bytes');
+      if (contentLengthHeader) res.setHeader('Content-Length', contentLengthHeader);
+      const contentRange = fileRes.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      res.end();
+      return true;
+    }
+
+    const reader = fileRes.body.getReader();
+    let closed = false;
+    res.on('close', () => {
+      closed = true;
+      reader.cancel().catch(() => {});
+    });
+
+    // Peek the first chunk BEFORE writing headers so HEIC/TIFF/RAW bytes saved under a `.jpg`
+    // filename can be converted on the fly on the very first request.
+    let firstBuf: Buffer | null = null;
+    try {
+      const firstRead = await reader.read();
+      if (!firstRead.done && firstRead.value) {
+        firstBuf = Buffer.from(firstRead.value);
+      }
+    } catch {
+      return false;
+    }
+
+    if (
+      allowConvert &&
+      firstBuf &&
+      fileRes.status === 200 &&
+      !req.headers.range &&
+      (!contentLength || contentLength <= LOCAL_CACHE_MAX_SIZE) &&
+      needsImageConversion(firstBuf, parsed.fileName, forceCompat)
+    ) {
+      const chunks: Buffer[] = [firstBuf];
+      let total = firstBuf.length;
+      try {
+        while (!closed) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const b = Buffer.from(value);
+          chunks.push(b);
+          total += b.length;
+        }
+      } catch {
+        return false;
+      }
+      if (closed) return true;
+      const fullBuf = Buffer.concat(chunks, total);
+      if (fullBuf.length <= LOCAL_CACHE_MAX_SIZE) {
+        this.saveToLocalCache(storageKey, fullBuf);
+      }
+      const served = await serveImageAsJpeg(storageKey, async () => fullBuf, req, res, {
+        prefetchedBytes: fullBuf,
+        forceCompat,
+        fileName: parsed.fileName,
+      });
+      if (served) return true;
+      // If conversion unexpectedly failed, send the original bytes so we don't hang
+      res.status(200);
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Length', String(fullBuf.length));
+      res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(parsed.fileName)}`);
+      res.end(fullBuf);
+      return true;
+    }
+
     res.status(fileRes.status);
     res.setHeader('Content-Type', contentType);
     res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(parsed.fileName)}`);
@@ -583,48 +686,42 @@ export class TelegramStorageAdapter implements StorageAdapter {
     const contentRange = fileRes.headers.get('content-range');
     if (contentRange) res.setHeader('Content-Range', contentRange);
 
-    if (req.method === 'HEAD' || !fileRes.body) {
-      res.end();
-      return true;
-    }
-
     // Cache full non-range responses <= 15 MB to local disk while streaming to browser
     const shouldCache = fileRes.status === 200 && !req.headers.range && (!contentLength || contentLength <= LOCAL_CACHE_MAX_SIZE);
     let cacheChunks: Buffer[] | null = shouldCache ? [] : null;
     let totalBytes = 0;
 
-    const reader = fileRes.body.getReader();
-    let closed = false;
-    res.on('close', () => {
-      closed = true;
-      reader.cancel().catch(() => {});
-    });
+    const writeChunk = async (buf: Buffer) => {
+      totalBytes += buf.length;
+      if (cacheChunks) {
+        if (totalBytes <= LOCAL_CACHE_MAX_SIZE) {
+          cacheChunks.push(buf);
+        } else {
+          cacheChunks = null;
+        }
+      }
+      const ok = res.write(buf);
+      if (!ok && !closed) {
+        await new Promise<void>((resolve) => {
+          const doneWait = () => {
+            res.off('drain', doneWait);
+            res.off('close', doneWait);
+            resolve();
+          };
+          res.once('drain', doneWait);
+          res.once('close', doneWait);
+        });
+      }
+    };
 
     try {
+      if (firstBuf && !closed) {
+        await writeChunk(firstBuf);
+      }
       while (!closed) {
         const { done, value } = await reader.read();
         if (done) break;
-        const buf = Buffer.from(value);
-        totalBytes += buf.length;
-        if (cacheChunks) {
-          if (totalBytes <= LOCAL_CACHE_MAX_SIZE) {
-            cacheChunks.push(buf);
-          } else {
-            cacheChunks = null;
-          }
-        }
-        const ok = res.write(buf);
-        if (!ok && !closed) {
-          await new Promise<void>((resolve) => {
-            const doneWait = () => {
-              res.off('drain', doneWait);
-              res.off('close', doneWait);
-              resolve();
-            };
-            res.once('drain', doneWait);
-            res.once('close', doneWait);
-          });
-        }
+        await writeChunk(Buffer.from(value));
       }
 
       if (cacheChunks && !closed && totalBytes > 0) {

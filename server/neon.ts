@@ -28,14 +28,37 @@ types.setTypeParser(20, (v: string) => parseInt(v, 10));
 // Connection
 // ---------------------------------------------------------------------------
 
+export function normalizeDatabaseUrl(rawInput: string | undefined | null): string | null {
+  let url = (rawInput || '').trim();
+  if (!url) return null;
+  // Strip accidental `psql '...'` wrapper copied from Neon's dashboard
+  if (/^psql\s+/i.test(url)) {
+    url = url.replace(/^psql\s+/i, '').trim();
+  }
+  // Strip matching surrounding single or double quotes
+  if (
+    (url.startsWith("'") && url.endsWith("'")) ||
+    (url.startsWith('"') && url.endsWith('"'))
+  ) {
+    url = url.slice(1, -1).trim();
+  }
+  if (!/^postgres(ql)?:\/\//i.test(url)) return null;
+  try {
+    const parsed = new URL(url);
+    if (!parsed.hostname) return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
 export function getDatabaseUrl(): string | null {
-  const url = (
+  return normalizeDatabaseUrl(
     process.env.DATABASE_URL ||
-    process.env.NEON_DATABASE_URL ||
-    process.env.POSTGRES_URL ||
-    ''
-  ).trim();
-  return url || null;
+      process.env.NEON_DATABASE_URL ||
+      process.env.POSTGRES_URL ||
+      ''
+  );
 }
 
 export function isNeonConfigured(): boolean {
@@ -84,7 +107,8 @@ export function getPool(): pg.Pool {
     ssl: useSsl ? { rejectUnauthorized: false } : false,
     max: 5,
     idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 25_000, // Neon can take a few seconds to wake from scale-to-zero
+    // Neon can take a few seconds to wake from scale-to-zero; keep dev fast so pre-warming doesn't time out
+    connectionTimeoutMillis: process.env.NODE_ENV === 'production' ? 25_000 : 8_000,
     keepAlive: true,
   });
 
@@ -381,8 +405,11 @@ export async function ensureNeonSchema(): Promise<void> {
 }
 
 /** Connects (with retries for Neon cold starts) and makes sure the schema exists. */
-export async function connectNeon(maxAttempts = 6): Promise<void> {
+export async function connectNeon(
+  maxAttempts = process.env.NODE_ENV === 'production' ? 6 : 2
+): Promise<void> {
   let lastErr: unknown = null;
+  const delayBase = process.env.NODE_ENV === 'production' ? 1500 : 800;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       await getPool().query('SELECT 1');
@@ -391,7 +418,7 @@ export async function connectNeon(maxAttempts = 6): Promise<void> {
     } catch (err) {
       lastErr = err;
       logger.warn(`⚠️ [Neon] connect attempt ${attempt}/${maxAttempts} failed: ${errMessage(err) || err}`);
-      if (attempt < maxAttempts) await sleep(1500 * attempt);
+      if (attempt < maxAttempts) await sleep(delayBase * attempt);
     }
   }
   throw new Error(
@@ -476,6 +503,15 @@ let flushing: Promise<void> | null = null;
 let failedWrites = 0;
 let lastWriteError: string | null = null;
 let lastWriteOkAt: string | null = null;
+let writeForwardingEnabled = true;
+
+export function setNeonWriteForwarding(enabled: boolean): void {
+  writeForwardingEnabled = enabled;
+}
+
+export function isNeonWriteForwardingEnabled(): boolean {
+  return writeForwardingEnabled && isNeonConfigured();
+}
 
 export function getWriteStats() {
   return {
@@ -488,7 +524,7 @@ export function getWriteStats() {
 
 /** Queue a write for Neon. Called by run() for every INSERT / UPDATE / DELETE. */
 export function pushWriteToNeon(sql: string, params: SqlParam[] = []): void {
-  if (!isNeonConfigured()) return;
+  if (!isNeonWriteForwardingEnabled()) return;
   writeQueue.push({ sql, params });
   if (!flushTimer) {
     flushTimer = setTimeout(() => {
@@ -554,7 +590,7 @@ async function applyOneByOne(batch: PendingWrite[]): Promise<void> {
 }
 
 export async function flushNeonWrites(): Promise<void> {
-  if (!isNeonConfigured()) return;
+  if (!isNeonWriteForwardingEnabled()) return;
   // Wait for any in-flight flush, then make sure nothing queued meanwhile is left behind
   while (flushing || writeQueue.length > 0) {
     if (flushing) {

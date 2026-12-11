@@ -10,6 +10,7 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { Readable } from 'stream';
 import { StorageAdapter, SignedUploadUrlResult } from './types.ts';
 import { isPreviewEnvironment } from '../config.ts';
+import { isNonWebAudioName, isNonWebImageName, isNonWebVideoName } from '../media/heic.ts';
 
 export interface S3Config {
   endpoint?: string;
@@ -234,12 +235,14 @@ export class S3StorageAdapter implements StorageAdapter {
     storageKey: string,
     _expiresInSeconds: number = 3600
   ): Promise<string> {
-    if (this.config.publicUrl) {
+    const needsProxy =
+      isNonWebImageName(storageKey) || isNonWebVideoName(storageKey) || isNonWebAudioName(storageKey);
+    if (this.config.publicUrl && !needsProxy) {
       const resolved = (await this.resolveKey(storageKey)) || this.cleanKey(storageKey);
       return `${this.config.publicUrl.replace(/\/+$/, '')}/${encodeURIComponent(resolved)}`;
     }
 
-    // Always route through /api/storage/view to ensure streaming cache, CORS, and fallback support
+    // Always route through /api/storage/view to ensure streaming cache, conversion, CORS, and fallback support
     return `/api/storage/view?key=${encodeURIComponent(storageKey)}`;
   }
 

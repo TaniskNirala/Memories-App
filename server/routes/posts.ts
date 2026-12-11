@@ -1,5 +1,6 @@
-import { safeExtension, isAllowedUploadMime, isAllowedMediaName, mimeFromName } from '../security/media.ts';
-import { makeWebCompatible } from '../media/transcode.ts';
+import { safeExtension, isAllowedUploadMime, isAllowedMediaName, isAllowedImageUploadMime, mimeFromName } from '../security/media.ts';
+import { makeWebCompatible, generateServerThumbnail, type UploadedFile } from '../media/transcode.ts';
+import { convertImageToJpeg } from '../media/heic.ts';
 import { Router, Response } from 'express';
 import crypto from 'crypto';
 import path from 'path';
@@ -13,7 +14,7 @@ import { isDeleteProtected } from '../config.ts';
 import { avatarUrlFor } from '../security/avatars.ts';
 import { logger, errMessage } from '../logger.ts';
 import { canUserViewPost } from '../security/postAccess.ts';
-import { uploadProgressClients, emitUploadProgress, emitUploadDone } from '../uploadProgress.ts';
+import { uploadProgressClients, emitStageProgress, emitUploadProgress, emitUploadDone } from '../uploadProgress.ts';
 import { computeFileSha256 } from '../security/fileHash.ts';
 import { MB, GB } from '../limits.ts';
 import type { Row } from '../rows.ts';
@@ -66,12 +67,48 @@ const USER_QUOTA_BYTES = (() => {
   return Number.isFinite(mb) && mb > 0 ? mb * MB : 0;
 })();
 
+const previewUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * MB, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '');
+    const extOk = !ext || isAllowedMediaName(file.originalname);
+    const byExt = mimeFromName(file.originalname);
+    if (byExt && (!file.mimetype || file.mimetype === 'application/octet-stream' || !isAllowedImageUploadMime(file.mimetype))) {
+      file.mimetype = byExt;
+    }
+    cb(null, extOk && isAllowedImageUploadMime(file.mimetype));
+  },
+});
+
 export const postsRouter = Router();
 postsRouter.use(requireApproved);
 
 // Expose active storage capabilities (max file size, dual-lane status) for upload validation
 postsRouter.get('/storage-capabilities', (_req: AuthenticatedRequest, res) => {
   res.json(getStorageCapabilities());
+});
+
+// Convert a non-web photo (HEIC, HEIF, TIFF, RAW, BMP, PSD…) into a small JPEG preview for the upload queue
+postsRouter.post('/preview-media', previewUpload.single('file'), async (req: AuthenticatedRequest, res) => {
+  const file = req.file;
+  if (!file || !file.buffer?.length) {
+    return res.status(400).json({ error: 'No valid image received' });
+  }
+  try {
+    const extHint = path.extname(file.originalname || '').toLowerCase() || undefined;
+    const jpeg = await convertImageToJpeg(file.buffer, { extHint, quality: 0.82, maxDim: 800 });
+    if (!jpeg) {
+      return res.status(422).json({ error: 'Could not generate preview for this image' });
+    }
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Content-Length', String(jpeg.length));
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(jpeg);
+  } catch (err) {
+    logger.warn('Preview generation failed:', errMessage(err) || err);
+    return res.status(500).json({ error: 'Preview generation failed' });
+  }
 });
 
 // SSE endpoint streaming server -> Telegram upload progress (Phase 2: 30-100% on client)
@@ -144,14 +181,38 @@ postsRouter.post(
         });
       }
 
-      // Convert formats browsers can't play/show (MKV, AVI, HEVC .mov, HEIC…) into MP4 / JPEG.
-      // No-op when ffmpeg isn't installed or the file is already web-friendly.
-      await makeWebCompatible(mainFile);
-      if (thumbFile) await makeWebCompatible(thumbFile);
+      // Convert formats browsers can't play/show (HEIC, HEIF, TIFF, RAW, MKV, AVI, HEVC .mov, AMR…) into JPEG / MP4 / MP3
+      // and stream live conversion progress over SSE so users see a conversion progress bar.
+      const compatInfo = await makeWebCompatible(mainFile, {
+        onProgress: (pct, label) => emitStageProgress(uploadId, 'converting', pct, label),
+      });
+
+      let activeThumbFile: UploadedFile | undefined = thumbFile;
+      if (activeThumbFile) {
+        await makeWebCompatible(activeThumbFile);
+      }
+
+      // Generate a real JPEG thumbnail on the server whenever the browser couldn't decode the file
+      // (e.g., HEIC/TIFF/RAW photo or HEVC/MKV/AVI video)
+      if (
+        !activeThumbFile &&
+        (mainFile.mimetype.startsWith('video/') ||
+          (mainFile.mimetype.startsWith('image/') && (compatInfo.converted || mainFile.size >= 250 * 1024)))
+      ) {
+        emitStageProgress(uploadId, 'converting', 95, 'Generating thumbnail preview…');
+        const generated = await generateServerThumbnail(
+          mainFile.path,
+          mainFile.mimetype.startsWith('video/'),
+          path.dirname(mainFile.path)
+        );
+        if (generated) {
+          activeThumbFile = generated.file;
+        }
+      }
 
       const userId = req.user!.id;
       let mainStorageKey = `posts/${userId}/${mainFile.filename}`;
-      let thumbStorageKey = thumbFile ? `posts/${userId}/${thumbFile.filename}` : mainStorageKey;
+      let thumbStorageKey = activeThumbFile ? `posts/${userId}/${activeThumbFile.filename}` : mainStorageKey;
 
       // Compute SHA-256 checksum via stream (safe for multi-GB videos)
       const checksum = await computeFileSha256(mainFile.path);
@@ -178,17 +239,17 @@ postsRouter.post(
 
           // Smart thumbnail handling: only upload real image thumbnails (never re-upload a whole video as its own thumb),
           // and skip redundant Telegram thumbnail upload for already-small photos (<250 KB)
-          const thumbIsImage = Boolean(thumbFile && thumbFile.mimetype.startsWith('image/'));
+          const thumbIsImage = Boolean(activeThumbFile && activeThumbFile.mimetype.startsWith('image/'));
           const shouldUploadThumb =
             thumbIsImage &&
             (caps.backend !== 'telegram' || mainFile.size >= 250 * 1024 || mainFile.mimetype.startsWith('video'));
 
-          if (thumbFile && shouldUploadThumb) {
-            const thumbBuf = fs.readFileSync(thumbFile.path);
-            const returnedThumbKey = await storage.putObject(thumbStorageKey, thumbBuf, thumbFile.mimetype, {
-              filePath: thumbFile.path,
-              fileName: thumbFile.originalname || thumbFile.filename,
-              fileSize: thumbFile.size,
+          if (activeThumbFile && shouldUploadThumb) {
+            const thumbBuf = fs.readFileSync(activeThumbFile.path);
+            const returnedThumbKey = await storage.putObject(thumbStorageKey, thumbBuf, activeThumbFile.mimetype, {
+              filePath: activeThumbFile.path,
+              fileName: activeThumbFile.originalname || activeThumbFile.filename,
+              fileSize: activeThumbFile.size,
             });
             if (typeof returnedThumbKey === 'string' && returnedThumbKey.length > 0) {
               thumbStorageKey = returnedThumbKey;
@@ -200,12 +261,12 @@ postsRouter.post(
           // Clean up temporary multer files once safely stored in Telegram (small images are cached in tg-cache)
           if (isTelegramKey(mainStorageKey)) {
             fs.unlink(mainFile.path, () => {});
-            if (thumbFile) fs.unlink(thumbFile.path, () => {});
+            if (activeThumbFile) fs.unlink(activeThumbFile.path, () => {});
           }
         } catch (cloudErr) {
           if (caps.backend === 'telegram') {
             fs.unlink(mainFile.path, () => {});
-            if (thumbFile) fs.unlink(thumbFile.path, () => {});
+            if (activeThumbFile) fs.unlink(activeThumbFile.path, () => {});
             throw new Error(errMessage(cloudErr) || 'Failed to upload file to Telegram storage');
           }
           logger.error('⚠️ Cloud storage sync warning (file safely saved on disk):', errMessage(cloudErr));
@@ -220,8 +281,8 @@ postsRouter.post(
         ? 'audio'
         : 'photo';
 
-      const width = parseInt(req.body.width, 10) || 1200;
-      const height = parseInt(req.body.height, 10) || 800;
+      const width = compatInfo.width || parseInt(req.body.width, 10) || 1200;
+      const height = compatInfo.height || parseInt(req.body.height, 10) || 800;
 
       res.json({
         success: true,
@@ -233,6 +294,7 @@ postsRouter.post(
         width,
         height,
         checksum,
+        converted: compatInfo.converted,
       });
     } catch (err) {
       if (uploadId) uploadProgressClients.delete(uploadId);

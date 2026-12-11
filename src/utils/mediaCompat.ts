@@ -1,26 +1,59 @@
 /**
  * Media compatibility helpers.
  *
- * Browsers only render a handful of image formats (JPEG, PNG, WebP, GIF, AVIF, BMP, SVG).
- * Phones often produce HEIC/HEIF (iPhone, many Android), and some files arrive with an
- * empty `File.type` (Windows / Android pickers). Both cases used to upload fine but then
- * never display. These helpers fix that on the way in, and repair old uploads on the way out.
+ * Browsers only render a handful of image & video formats natively. Phones and cameras produce
+ * HEIC/HEIF/HIF, TIFF, Camera RAW (DNG/CR2/CR3/NEF/ARW…), HEVC .mov, MKV, AVI, AMR, etc.,
+ * and some pickers leave `File.type` empty.
+ *
+ * These helpers:
+ *  - accept every photo, RAW, video, and audio format on upload
+ *  - request lightweight server JPEG previews for non-web images before upload
+ *  - detect when a file will need server conversion (so UI can show a conversion progress bar)
+ *  - automatically self-heal already-uploaded images & videos via `?compat=1`
  */
 
 const EXT_MIME: Record<string, string> = {
-  jpg: 'image/jpeg', jpeg: 'image/jpeg', jfif: 'image/jpeg', png: 'image/png', webp: 'image/webp',
-  gif: 'image/gif', avif: 'image/avif', bmp: 'image/bmp', heic: 'image/heic', heif: 'image/heif',
-  tif: 'image/tiff', tiff: 'image/tiff', dng: 'image/x-adobe-dng',
+  // Standard & modern web images
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', jfif: 'image/jpeg', jpe: 'image/jpeg',
+  png: 'image/png', webp: 'image/webp', gif: 'image/gif', avif: 'image/avif', ico: 'image/x-icon',
+
+  // Non-web / phone / camera images & RAW
+  heic: 'image/heic', heif: 'image/heif', hif: 'image/heif', heics: 'image/heic-sequence', heifs: 'image/heif-sequence',
+  bmp: 'image/bmp', tif: 'image/tiff', tiff: 'image/tiff',
+  dng: 'image/x-adobe-dng', cr2: 'image/x-canon-cr2', cr3: 'image/x-canon-cr3',
+  nef: 'image/x-nikon-nef', arw: 'image/x-sony-arw', orf: 'image/x-olympus-orf',
+  rw2: 'image/x-panasonic-rw2', raf: 'image/x-fuji-raf', srw: 'image/x-samsung-srw', pef: 'image/x-pentax-pef',
+  psd: 'image/vnd.adobe.photoshop', jp2: 'image/jp2', j2k: 'image/jp2', jxl: 'image/jxl',
+  tga: 'image/x-tga', ppm: 'image/x-portable-pixmap', pgm: 'image/x-portable-graymap', pbm: 'image/x-portable-bitmap',
+
+  // Video
   mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm',
   mkv: 'video/x-matroska', '3gp': 'video/3gpp', '3g2': 'video/3gpp2', avi: 'video/x-msvideo',
-  wmv: 'video/x-ms-wmv', flv: 'video/x-flv', mpg: 'video/mpeg', mpeg: 'video/mpeg', ts: 'video/mp2t',
-  mts: 'video/mp2t', m2ts: 'video/mp2t', ogv: 'video/ogg',
-  mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', wav: 'audio/wav', ogg: 'audio/ogg',
-  oga: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac', amr: 'audio/amr',
+  wmv: 'video/x-ms-wmv', flv: 'video/x-flv', f4v: 'video/x-f4v',
+  mpg: 'video/mpeg', mpeg: 'video/mpeg', mpe: 'video/mpeg',
+  ts: 'video/mp2t', mts: 'video/mp2t', m2ts: 'video/mp2t', ogv: 'video/ogg',
+  vob: 'video/dvd', asf: 'video/x-ms-asf', divx: 'video/x-divx', rmvb: 'video/vnd.rn-realvideo',
+  hevc: 'video/hevc', h265: 'video/hevc',
+
+  // Audio
+  mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', wav: 'audio/wav',
+  ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
+  amr: 'audio/amr', wma: 'audio/x-ms-wma', aiff: 'audio/aiff', aif: 'audio/aiff',
+  caf: 'audio/x-caf', alac: 'audio/mp4', mka: 'audio/x-matroska',
 };
 
+/** Accept string for file pickers covering every supported image, RAW, video, and audio format. */
+export const ALL_MEDIA_ACCEPT =
+  'image/*,video/*,audio/*,.heic,.heif,.hif,.heics,.heifs,.tif,.tiff,.bmp,.avif,.dng,.cr2,.cr3,.nef,.arw,.orf,.rw2,.raf,.srw,.pef,.psd,.jp2,.j2k,.jxl,.mkv,.avi,.mov,.wmv,.flv,.f4v,.3gp,.3g2,.mpg,.mpeg,.ts,.mts,.m2ts,.ogv,.vob,.asf,.hevc,.h265,.amr,.wma,.aiff,.aif,.caf,.flac,.opus,.m4a,.ogg';
+
 /** Image types every modern browser can draw natively. */
-const WEB_SAFE_IMAGES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif', 'image/bmp']);
+const WEB_SAFE_IMAGES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif']);
+
+const NON_WEB_VIDEO_EXTS = new Set([
+  'mov', 'mkv', 'avi', 'wmv', 'flv', 'f4v', '3gp', '3g2', 'mpg', 'mpeg', 'mpe', 'ts', 'mts', 'm2ts', 'ogv', 'vob', 'asf', 'divx', 'rmvb', 'hevc', 'h265',
+]);
+
+const NON_WEB_AUDIO_EXTS = new Set(['amr', 'wma', 'aiff', 'aif', 'caf', 'mka']);
 
 export function extOf(name: string): string {
   const m = /\.([a-z0-9]+)$/i.exec(name || '');
@@ -36,16 +69,66 @@ export function guessMime(file: File): string {
 
 export function isMediaFile(file: File): boolean {
   const t = guessMime(file);
+  if (t === 'image/svg+xml' || t.includes('svg')) return false;
   return t.startsWith('image/') || t.startsWith('video/') || t.startsWith('audio/');
 }
 
-function isHeicBytes(buf: ArrayBuffer): boolean {
-  const b = new Uint8Array(buf.slice(0, 32));
-  if (b.length < 12) return false;
-  const box = String.fromCharCode(b[4], b[5], b[6], b[7]);
-  if (box !== 'ftyp') return false;
-  const brand = String.fromCharCode(b[8], b[9], b[10], b[11]).toLowerCase();
-  return ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'mif1', 'msf1'].includes(brand);
+/** Returns true when a selected file will be converted on the server (HEIC/TIFF/RAW/MKV/MOV/AVI/AMR…). */
+export function willNeedServerConversion(file: File): boolean {
+  const mime = guessMime(file);
+  const ext = extOf(file.name);
+  if (mime.startsWith('image/')) return !WEB_SAFE_IMAGES.has(mime);
+  if (mime.startsWith('video/')) return NON_WEB_VIDEO_EXTS.has(ext) || mime === 'video/quicktime' || mime === 'video/hevc';
+  if (mime.startsWith('audio/')) return NON_WEB_AUDIO_EXTS.has(ext);
+  return false;
+}
+
+/** Returns true when a selected photo needs a server-generated JPEG preview in Chrome/Firefox/Edge. */
+export function needsServerPreview(file: File): boolean {
+  const mime = guessMime(file);
+  return mime.startsWith('image/') && !WEB_SAFE_IMAGES.has(mime);
+}
+
+/** Asks the server to render a small JPEG preview for HEIC/TIFF/RAW files before upload. */
+export async function fetchServerPreviewUrl(file: File): Promise<string | null> {
+  try {
+    const fd = new FormData();
+    fd.append('file', file, file.name);
+    const res = await fetch('/api/posts/preview-media', {
+      method: 'POST',
+      credentials: 'include',
+      body: fd,
+    });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    if (!blob || blob.size < 32) return null;
+    return URL.createObjectURL(blob);
+  } catch {
+    return null;
+  }
+}
+
+/** Appends `compat=1` to a media URL so the server converts any incompatible image/video/audio on the fly. */
+export function withCompatParam(url: string): string {
+  if (!url || url.startsWith('blob:') || url.startsWith('data:')) return url;
+  try {
+    const parsed = new URL(url, window.location.origin);
+    if (parsed.searchParams.get('compat') === '1') return url;
+    parsed.searchParams.set('compat', '1');
+    return parsed.origin === window.location.origin
+      ? `${parsed.pathname}${parsed.search}${parsed.hash}`
+      : parsed.toString();
+  } catch {
+    return url.includes('?') ? `${url}&compat=1` : `${url}?compat=1`;
+  }
+}
+
+/** Returns true if a URL already points at a non-web format that the server converts on the fly. */
+export function isNonWebMediaUrl(url: string | undefined): boolean {
+  if (!url) return false;
+  return /\.(heic|heif|hif|tif|tiff|bmp|dng|cr2|cr3|nef|arw|orf|rw2|raf|psd|jp2|jxl|mkv|avi|wmv|flv|3gp|3g2|mpg|mpeg|ts|mts|m2ts|ogv|vob|asf|hevc|h265|amr|wma|aiff|aif|caf)([?&#]|$)/i.test(
+    decodeURIComponent(url)
+  );
 }
 
 async function drawToJpeg(source: Blob): Promise<Blob | null> {
@@ -63,19 +146,18 @@ async function drawToJpeg(source: Blob): Promise<Blob | null> {
 }
 
 /**
- * Converts an image blob the browser can't show to JPEG, when the browser itself can decode it
- * (Safari decodes HEIC). Otherwise returns null and the server converts it on upload.
- * (A JS HEIC decoder can't run here: the site's security policy blocks eval, which they need.)
+ * Converts an image blob to JPEG when the browser itself can decode it (e.g., Safari decodes HEIC).
+ * Otherwise returns null and the server converts it seamlessly on upload.
  */
 export async function convertToJpeg(blob: Blob): Promise<Blob | null> {
   return drawToJpeg(blob);
 }
 
 /**
- * Returns a File that every browser can display:
+ * Normalizes a File on selection:
  *  - fills in a missing MIME type from the extension
- *  - converts HEIC / HEIF / TIFF photos to JPEG
- * Videos and audio are passed through (the server converts unplayable videos).
+ *  - converts non-web images to JPEG in browsers that support native decoding (Safari)
+ *  - passes everything else cleanly to the server conversion pipeline
  */
 export async function normalizeMediaFile(file: File): Promise<File> {
   const mime = guessMime(file);
@@ -101,9 +183,33 @@ export async function normalizeMediaFiles(files: File[]): Promise<File[]> {
 }
 
 /**
- * Repairs images that were uploaded before conversion existed (e.g. old HEIC photos).
- * When any <img> fails to load, fetch its bytes; if they are HEIC, convert in the
- * browser and swap in the JPEG. Runs once per URL and is cached.
+ * Switches a `<video>` element to the server's on-the-fly MP4 transcoding endpoint (`?compat=1`)
+ * whenever the browser fails to play it OR loads an HEVC video with a black screen (`videoWidth === 0`).
+ * Returns true if it triggered a compat reload.
+ */
+export function triggerVideoCompatFallback(videoEl: HTMLVideoElement): boolean {
+  if (!videoEl || videoEl.dataset.compatVideoTried === '1') return false;
+  const src = videoEl.currentSrc || videoEl.getAttribute('src') || '';
+  if (!src || src.startsWith('blob:') || src.startsWith('data:')) return false;
+  const compatUrl = withCompatParam(src);
+  if (compatUrl === src) return false;
+  videoEl.dataset.compatVideoTried = '1';
+  const wasPlaying = !videoEl.paused;
+  videoEl.src = compatUrl;
+  videoEl.load();
+  if (wasPlaying) {
+    videoEl.play().catch(() => {});
+  }
+  return true;
+}
+
+/**
+ * Global self-healing fallback for ANY `<img>` or `<video>` on the page.
+ *
+ * - If an `<img>` fails to decode (e.g., old HEIC/HEIF/TIFF/RAW/CMYK/AVIF file or transient server hiccup),
+ *   requests `?compat=1` from the server so the server converts it to standard sRGB JPEG and caches it.
+ * - If a `<video>` fails to decode (e.g., HEVC `.mov`/`.mp4`, `.mkv`, `.avi`), switches to `?compat=1`
+ *   so the server transcodes & streams H.264/AAC MP4.
  */
 export function installImageFallback(): void {
   if (typeof window === 'undefined') return;
@@ -112,9 +218,8 @@ export function installImageFallback(): void {
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
   const fetchWithRetry = async (src: string): Promise<globalThis.Response | null> => {
-    // The server may be waking up or Telegram may be rate-limiting: try a few times before giving up.
-    for (let attempt = 0; attempt < 4; attempt++) {
-      if (attempt > 0) await sleep(1000 * 2 ** (attempt - 1)); // 1s, 2s, 4s
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await sleep(800 * 2 ** (attempt - 1));
       try {
         const res = await fetch(src, { credentials: 'include', cache: 'no-store' });
         if (res.ok) return res;
@@ -126,29 +231,26 @@ export function installImageFallback(): void {
     return null;
   };
 
-  const repair = (src: string) => {
-    let p = cache.get(src);
+  const repairImage = (src: string) => {
+    const compatSrc = withCompatParam(src);
+    let p = cache.get(compatSrc);
     if (!p) {
       p = (async () => {
         try {
-          const res = await fetchWithRetry(src);
+          const res = await fetchWithRetry(compatSrc);
           if (!res) return null;
-          const buf = await res.arrayBuffer();
           const ct = (res.headers.get('content-type') || '').toLowerCase();
-          const looksHeic = isHeicBytes(buf) || ct.includes('heic') || ct.includes('heif') || ct.includes('tiff');
-          const blob = new Blob([buf], { type: looksHeic ? 'image/heic' : ct || 'image/jpeg' });
-          // Fixes wrong/missing Content-Type too: a blob URL is drawn regardless of server headers.
-          if (!looksHeic) return URL.createObjectURL(blob);
-          const jpeg = await convertToJpeg(blob);
-          return jpeg ? URL.createObjectURL(jpeg) : null;
+          if (ct.includes('svg') || ct.includes('html') || ct.includes('json')) return null;
+          const blob = await res.blob();
+          if (!blob || blob.size < 32) return null;
+          return URL.createObjectURL(blob);
         } catch {
           return null;
         }
       })();
-      cache.set(src, p);
-      // Don't remember failures forever: a later view should try again
+      cache.set(compatSrc, p);
       p.then((v) => {
-        if (!v) cache.delete(src);
+        if (!v) cache.delete(compatSrc);
       });
     }
     return p;
@@ -157,18 +259,25 @@ export function installImageFallback(): void {
   window.addEventListener(
     'error',
     (ev) => {
-      const el = ev.target as HTMLImageElement | null;
-      if (!el || el.tagName !== 'IMG') return;
-      const src = el.currentSrc || el.src;
-      if (!src || src.startsWith('blob:') || src.startsWith('data:') || el.dataset.compatTried) return;
-      el.dataset.compatTried = '1';
-      repair(src).then((fixed) => {
-        if (fixed) {
-          el.removeAttribute('srcset');
-          el.src = fixed;
-        }
-      });
+      const target = ev.target as HTMLElement | null;
+      if (!target) return;
+
+      if (target.tagName === 'IMG') {
+        const el = target as HTMLImageElement;
+        const src = el.currentSrc || el.src;
+        if (!src || src.startsWith('blob:') || src.startsWith('data:') || el.dataset.compatTried) return;
+        // Let components with custom multi-stage handlers defer to ?compat=1 first
+        el.dataset.compatTried = '1';
+        repairImage(src).then((fixed) => {
+          if (fixed) {
+            el.removeAttribute('srcset');
+            el.src = fixed;
+          }
+        });
+      } else if (target.tagName === 'VIDEO') {
+        triggerVideoCompatFallback(target as HTMLVideoElement);
+      }
     },
-    true // capture: <img> error events don't bubble
+    true // capture: media error events don't bubble
   );
 }

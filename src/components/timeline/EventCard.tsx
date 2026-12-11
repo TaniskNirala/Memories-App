@@ -3,6 +3,7 @@ import { FeedItem } from '../../types/index.ts';
 import { Sparkles, MessageSquare, Layers, Trash2, MoreHorizontal, Calendar, Images, MapPin, ShieldAlert, SlidersHorizontal, PencilLine, Users, ArrowUpRight } from 'lucide-react';
 import { Dropdown, MenuItem, Dot } from '../ui/kit.tsx';
 import { dayNumber, monthShort, formatCount } from '../../lib/format.ts';
+import { withCompatParam } from '../../utils/mediaCompat.ts';
 
 export const EventCard: React.FC<{
   item: Extract<FeedItem, { type: 'collection_card' }>;
@@ -56,11 +57,20 @@ export const EventCard: React.FC<{
                   className="h-full w-full object-cover"
                   onError={(e) => {
                     const target = e.currentTarget;
-                    if (!target.dataset.tried && url.includes('key=')) {
-                      target.dataset.tried = 'true';
+                    const stage = target.dataset.tried || '0';
+                    if (stage === '0') {
+                      const compat = withCompatParam(target.currentSrc || url);
+                      if (compat && compat !== (target.currentSrc || url)) {
+                        target.dataset.tried = '1';
+                        target.src = compat;
+                        return;
+                      }
+                    }
+                    if ((stage === '0' || stage === '1') && url.includes('key=')) {
+                      target.dataset.tried = '2';
                       try {
                         const key = new URL(url, window.location.origin).searchParams.get('key');
-                        if (key) target.src = `/api/storage/view?key=${encodeURIComponent(key)}`;
+                        if (key) target.src = withCompatParam(`/api/storage/view?key=${encodeURIComponent(key)}`);
                       } catch {
                         // malformed image URL: leave the image as it is
                       }

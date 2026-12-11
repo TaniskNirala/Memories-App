@@ -14,10 +14,23 @@ import { LocalDiskStorageAdapter } from './server/storage/local.ts';
 import { getStorageAdapter, isTelegramKey } from './server/storage/index.ts';
 import { repairPostFileKeys } from './server/storage/sync.ts';
 import { startTelegramDeletionWatcher, stopTelegramDeletionWatcher } from './server/storage/tg-deletion-sync.ts';
-import { isDeleteProtected } from './server/config.ts';
+import { isDeleteProtected, resolveServerPort, resolveServerHost } from './server/config.ts';
 import { corsMiddleware, securityHeaders, setUntrustedContentHeaders } from './server/security/http.ts';
 import { MIME_BY_EXT, isAllowedMediaName } from './server/security/media.ts';
-import { isHeicName, serveHeicAsJpeg } from './server/media/heic.ts';
+import {
+  hasCachedImage,
+  isAudioName,
+  isNonWebAudioName,
+  isNonWebImageName,
+  isNonWebVideoName,
+  isVideoName,
+  needsImageConversion,
+  readFileHeader,
+  serveAudioAsMp3,
+  serveImageAsJpeg,
+  serveVideoAsMp4,
+  streamFileWithRanges,
+} from './server/media/heic.ts';
 import { canAccessStorageKey, canAccessTelegramMessage, normaliseKey } from './server/security/mediaAccess.ts';
 
 // Routers
@@ -44,7 +57,7 @@ export async function createApp() {
   // Prune old login attempts on boot. Must run AFTER the database is initialised
   // (recent failures are kept so a restart cannot reset rate limits).
   clearLoginAttempts();
-  await repairPostFileKeys().catch((e) => logger.warn('Storage key repair notice:', e));
+  void repairPostFileKeys().catch((e) => logger.warn('Storage key repair notice:', e));
 
   const app = express();
 
@@ -176,39 +189,15 @@ export async function createApp() {
     }
   });
 
-  // Uploads directory: per-file authorization, media extensions only, never rendered as a page
-  const decodeUploadKey = (req: express.Request) => {
-    try {
-      return decodeURIComponent(req.path).replace(/^[/\\]+/, '');
-    } catch {
-      return '';
+  /** Loads a stored file's bytes from whichever backend holds it (used for on-the-fly conversion). */
+  const loadStoredBytes = async (key: string, diskPath?: string): Promise<Buffer | null> => {
+    if (diskPath && fs.existsSync(diskPath)) {
+      try {
+        return fs.readFileSync(diskPath);
+      } catch {
+        // fall through
+      }
     }
-  };
-  app.use(
-    '/uploads',
-    (req, res, next) => {
-      if (!isAllowedMediaName(decodeUploadKey(req))) return res.status(404).end();
-      next();
-    },
-    requireMediaAccess({ key: decodeUploadKey }),
-    express.static(path.resolve(process.cwd(), 'uploads'), {
-      dotfiles: 'deny',
-      index: false,
-      redirect: false,
-      setHeaders: (res, filePath) => {
-        // Always send the correct type (express's built-in table misses avif/heic/mkv/3gp…,
-        // and with nosniff a wrong type stops the browser from showing the file).
-        const knownMime = MIME_BY_EXT[path.extname(filePath).toLowerCase()];
-        if (knownMime) res.setHeader('Content-Type', knownMime);
-        res.setHeader('Cache-Control', 'private, max-age=3600');
-        setUntrustedContentHeaders(res);
-        res.setHeader('Content-Disposition', 'inline');
-      },
-    })
-  );
-
-  /** Loads a stored file's bytes from whichever backend holds it (used for HEIC → JPEG). */
-  const loadStoredBytes = async (key: string): Promise<Buffer | null> => {
     try {
       const storage = getStorageAdapter();
       if (storage.getObject) {
@@ -227,6 +216,126 @@ export async function createApp() {
     return null;
   };
 
+  /** Resolves either a local file path or in-memory bytes for on-the-fly video/audio transcoding. */
+  const loadStoredSource = async (
+    key: string,
+    diskPath?: string
+  ): Promise<{ filePath?: string; bytes?: Buffer } | null> => {
+    if (diskPath && fs.existsSync(diskPath)) return { filePath: diskPath };
+    try {
+      const p = localStorageAdapter.getFilePath(key);
+      if (fs.existsSync(p)) return { filePath: p };
+    } catch {
+      // not on disk
+    }
+    const bytes = await loadStoredBytes(key);
+    return bytes ? { bytes } : null;
+  };
+
+  /**
+   * Transparently serves a browser-compatible JPEG / MP4 / MP3 whenever a stored file
+   * is in a non-web format (HEIC, HEIF, TIFF, RAW, BMP, MKV, AVI, HEVC, AMR, WMA…)
+   * or when the client explicitly asks for `?compat=1`.
+   */
+  const maybeServeConverted = async (
+    storageKey: string,
+    req: express.Request,
+    res: express.Response,
+    diskPath?: string
+  ): Promise<boolean> => {
+    if (req.query.raw === '1') return false;
+    const forceCompat = req.query.compat === '1';
+    const nameHint = diskPath || storageKey;
+
+    if (isNonWebVideoName(nameHint) || (forceCompat && isVideoName(nameHint))) {
+      return serveVideoAsMp4(storageKey, () => loadStoredSource(storageKey, diskPath), req, res);
+    }
+    if (isNonWebAudioName(nameHint) || (forceCompat && isAudioName(nameHint))) {
+      return serveAudioAsMp3(storageKey, () => loadStoredSource(storageKey, diskPath), req, res);
+    }
+    if (
+      hasCachedImage(storageKey) &&
+      !isVideoName(nameHint) &&
+      !isAudioName(nameHint)
+    ) {
+      return serveImageAsJpeg(storageKey, () => loadStoredBytes(storageKey, diskPath), req, res, {
+        forceCompat,
+        fileName: nameHint,
+      });
+    }
+    if (
+      isNonWebImageName(nameHint) ||
+      (forceCompat && !isVideoName(nameHint) && !isAudioName(nameHint))
+    ) {
+      return serveImageAsJpeg(storageKey, () => loadStoredBytes(storageKey, diskPath), req, res, {
+        forceCompat,
+        fileName: nameHint,
+      });
+    }
+    if (diskPath && fs.existsSync(diskPath)) {
+      const hdr = readFileHeader(diskPath, 64);
+      if (hdr && needsImageConversion(hdr, diskPath, forceCompat)) {
+        return serveImageAsJpeg(storageKey, async () => fs.readFileSync(diskPath), req, res, {
+          forceCompat,
+          fileName: diskPath,
+        });
+      }
+    }
+    return false;
+  };
+
+  // Uploads directory: per-file authorization, media extensions only, never rendered as a page
+  const decodeUploadKey = (req: express.Request) => {
+    try {
+      return decodeURIComponent(req.path).replace(/^[/\\]+/, '');
+    } catch {
+      return '';
+    }
+  };
+  app.use(
+    '/uploads',
+    (req, res, next) => {
+      if (!isAllowedMediaName(decodeUploadKey(req))) return res.status(404).end();
+      next();
+    },
+    requireMediaAccess({ key: decodeUploadKey }),
+    async (req, res, next) => {
+      try {
+        const key = decodeUploadKey(req);
+        if (key && req.query.raw !== '1') {
+          let diskPath: string | undefined;
+          try {
+            const p = localStorageAdapter.getFilePath(key);
+            if (fs.existsSync(p)) diskPath = p;
+          } catch {
+            // ignore
+          }
+          if (diskPath) {
+            setUntrustedContentHeaders(res);
+            if (await maybeServeConverted(key, req, res, diskPath)) return;
+          }
+        }
+      } catch (err) {
+        logger.warn('Uploads compat middleware notice:', errMessage(err) || err);
+      }
+      next();
+    },
+    express.static(path.resolve(process.cwd(), 'uploads'), {
+      dotfiles: 'deny',
+      index: false,
+      redirect: false,
+      setHeaders: (res, filePath) => {
+        // Always send the correct type (express's built-in table misses avif/heic/mkv/3gp…,
+        // and with nosniff a wrong type stops the browser from showing the file).
+        const knownMime = MIME_BY_EXT[path.extname(filePath).toLowerCase()];
+        if (knownMime) res.setHeader('Content-Type', knownMime);
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        setUntrustedContentHeaders(res);
+        res.setHeader('Content-Disposition', 'inline');
+      },
+    })
+  );
+
   // NotaForge-style direct Telegram MTProto media streaming endpoint (clean filename path for HTML5 <video> seeking)
   const handleDirectTelegramFile = async (req: express.Request, res: express.Response) => {
     try {
@@ -239,10 +348,8 @@ export async function createApp() {
 
       setUntrustedContentHeaders(res);
 
-      // HEIC photos: browsers (except Safari) can't show them, so send a JPEG instead
-      if (isHeicName(storageKey) && req.query.raw !== '1') {
-        if (await serveHeicAsJpeg(storageKey, () => loadStoredBytes(storageKey), req, res)) return;
-      }
+      // Convert non-web images, videos, and audio on the fly (cached on disk)
+      if (await maybeServeConverted(storageKey, req, res)) return;
 
       const storage = getStorageAdapter();
       if (storage.streamToResponse) {
@@ -279,10 +386,8 @@ export async function createApp() {
         return res.status(400).json({ error: 'Invalid key' });
       }
 
-      // HEIC photos: browsers (except Safari) can't show them, so send a JPEG instead
-      if (isHeicName(cleanKey) && req.query.raw !== '1') {
-        if (await serveHeicAsJpeg(cleanKey, () => loadStoredBytes(cleanKey), req, res)) return;
-      }
+      // Serve already-cached or clearly non-web formats (HEIC, TIFF, RAW, MKV, AVI, AMR…) or `?compat=1`
+      if (await maybeServeConverted(cleanKey, req, res)) return;
 
       // 0. Route Telegram keys (tg:<file_id>/... and tgmsg:<msg_id>/...) with full HTTP 206 Range support
       const storage = getStorageAdapter();
@@ -345,45 +450,52 @@ export async function createApp() {
       }
 
       if (fs.existsSync(targetPath)) {
+        // Inspect magic bytes on disk before streaming raw — catches HEIC/TIFF/RAW saved under `.jpg`!
+        if (await maybeServeConverted(cleanKey, req, res, targetPath)) return;
+
         const ext = path.extname(targetPath).toLowerCase();
         const mimeType = MIME_BY_EXT[ext] || 'application/octet-stream';
-
-        const stat = fs.statSync(targetPath);
-        res.setHeader('Content-Type', mimeType);
-        res.setHeader('Accept-Ranges', 'bytes');
-        res.setHeader('Cache-Control', 'private, max-age=86400');
-
-        const rangeHeader = req.headers.range;
-        if (rangeHeader) {
-          const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
-          if (m && (m[1] !== '' || m[2] !== '')) {
-            let start = 0;
-            let end = stat.size - 1;
-            if (m[1] === '') {
-              start = Math.max(0, stat.size - parseInt(m[2], 10));
-            } else {
-              start = parseInt(m[1], 10);
-              if (m[2] !== '') end = Math.min(parseInt(m[2], 10), stat.size - 1);
-            }
-            if (start < stat.size && start <= end) {
-              res.status(206);
-              res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
-              res.setHeader('Content-Length', end - start + 1);
-              return fs.createReadStream(targetPath, { start, end }).pipe(res);
-            }
-            res.setHeader('Content-Range', `bytes */${stat.size}`);
-            return res.status(416).end();
-          }
-        }
-
-        res.setHeader('Content-Length', stat.size);
-        return fs.createReadStream(targetPath).pipe(res);
+        streamFileWithRanges(targetPath, mimeType, req, res, 'private, max-age=86400');
+        return;
       }
 
       // 2. Try S3 / Backblaze B2 storage adapter via streaming pipe
       if (storage.getObjectStream) {
         const streamObj = await storage.getObjectStream(cleanKey);
         if (streamObj && streamObj.stream) {
+          const allowConvert = req.query.raw !== '1' && !req.headers.range && req.method !== 'HEAD';
+          const forceCompat = req.query.compat === '1';
+
+          // Peek the first chunk before sending headers so HEIC/TIFF/RAW saved under `.jpg` in S3 converts transparently
+          const iterator = streamObj.stream[Symbol.asyncIterator]();
+          const first = await iterator.next();
+          const firstBuf = !first.done && first.value ? (Buffer.isBuffer(first.value) ? first.value : Buffer.from(first.value)) : null;
+
+          if (allowConvert && firstBuf && needsImageConversion(firstBuf, cleanKey, forceCompat)) {
+            const chunks: Buffer[] = [firstBuf];
+            for await (const restChunk of { [Symbol.asyncIterator]: () => iterator }) {
+              chunks.push(Buffer.isBuffer(restChunk) ? restChunk : Buffer.from(restChunk));
+            }
+            const fullBuf = Buffer.concat(chunks);
+            try {
+              const dir = path.dirname(targetPath);
+              if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+              fs.writeFileSync(targetPath, fullBuf);
+            } catch {}
+            if (
+              await serveImageAsJpeg(cleanKey, async () => fullBuf, req, res, {
+                prefetchedBytes: fullBuf,
+                forceCompat,
+                fileName: cleanKey,
+              })
+            ) {
+              return;
+            }
+            res.setHeader('Content-Type', streamObj.contentType || 'image/jpeg');
+            res.setHeader('Content-Length', String(fullBuf.length));
+            return res.send(fullBuf);
+          }
+
           res.setHeader('Content-Type', streamObj.contentType || 'image/jpeg');
           if (streamObj.contentLength) {
             res.setHeader('Content-Length', streamObj.contentLength);
@@ -392,10 +504,6 @@ export async function createApp() {
 
           const passForDisk = new PassThrough();
           const passForRes = new PassThrough();
-          streamObj.stream.pipe(passForDisk);
-          streamObj.stream.pipe(passForRes);
-
-          // Cache to local disk in background for instant subsequent requests
           try {
             const dir = path.dirname(targetPath);
             if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -403,10 +511,33 @@ export async function createApp() {
             diskWrite.on('error', (err) => logger.warn('Disk cache write notice:', err.message));
             passForDisk.pipe(diskWrite);
           } catch {
-            // best-effort disk cache; the response is still sent to the client
+            // best-effort disk cache
           }
 
-          return passForRes.pipe(res);
+          passForRes.pipe(res);
+          if (firstBuf) {
+            passForDisk.write(firstBuf);
+            passForRes.write(firstBuf);
+          }
+          (async () => {
+            try {
+              for await (const chunk of { [Symbol.asyncIterator]: () => iterator }) {
+                const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                passForDisk.write(b);
+                if (!passForRes.write(b)) {
+                  await new Promise<void>((r) => passForRes.once('drain', r));
+                }
+              }
+            } finally {
+              passForDisk.end();
+              passForRes.end();
+            }
+          })().catch((err) => {
+            logger.warn('S3 stream pump warning:', errMessage(err) || err);
+            passForDisk.end();
+            passForRes.end();
+          });
+          return;
         }
       } else if (storage.getObject) {
         const obj = await storage.getObject(cleanKey);
@@ -417,6 +548,18 @@ export async function createApp() {
             fs.writeFileSync(targetPath, obj.data);
           } catch {
             // best-effort disk cache; the response is still sent to the client
+          }
+
+          if (req.query.raw !== '1' && needsImageConversion(obj.data, cleanKey, req.query.compat === '1')) {
+            if (
+              await serveImageAsJpeg(cleanKey, async () => obj.data, req, res, {
+                prefetchedBytes: obj.data,
+                forceCompat: req.query.compat === '1',
+                fileName: cleanKey,
+              })
+            ) {
+              return;
+            }
           }
 
           res.setHeader('Content-Type', obj.contentType || 'image/jpeg');
@@ -488,7 +631,8 @@ export async function createApp() {
 
 async function startServer() {
   const app = await createApp();
-  const PORT = Number(process.env.PORT) || 3000;
+  const PORT = resolveServerPort();
+  const HOST = resolveServerHost();
 
   const distDir = path.resolve(__dirname, 'dist');
   const distIndexHtml = path.join(distDir, 'index.html');
@@ -528,8 +672,8 @@ self.addEventListener('activate', (e) => {
     app.use(vite.middlewares);
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    logger.info(`Nest server listening on http://0.0.0.0:${PORT}`);
+  const server = app.listen(PORT, HOST, () => {
+    logger.info(`Nest server listening on http://${HOST}:${PORT}`);
     startTelegramDeletionWatcher();
   });
 

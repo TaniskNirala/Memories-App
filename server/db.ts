@@ -12,6 +12,7 @@ import {
   flushNeonWrites,
   shouldForwardToNeon,
   getWriteStats,
+  setNeonWriteForwarding,
 } from './neon.ts';
 import { logger, errMessage } from './logger.ts';
 import type { Row } from './rows.ts';
@@ -64,26 +65,40 @@ async function initDb(): Promise<Db> {
 
   if (isNeonConfigured()) {
     logger.info(`🔌 [Neon] Connecting to ${getMaskedNeonTarget()} ...`);
-    // Throws (and stops the boot) if Neon is unreachable: starting with an empty cache would
-    // look like data loss, and we must never write over Neon from a stale/empty copy.
-    await connectNeon();
+    try {
+      await connectNeon();
 
-    const neonUsers = await countNeonRows('users');
-    const localUsers = localCount(local, 'users');
+      const neonUsers = await countNeonRows('users');
+      const localUsers = localCount(local, 'users');
 
-    if (neonUsers === 0 && localUsers > 0) {
-      // First ever boot on Neon: migrate whatever the local database file already contains.
-      logger.info(`🚚 [Neon] Neon is empty - migrating ${localUsers} existing local user(s) and their data into Neon...`);
-      const pushed = await pushAllLocalToNeon(local);
-      if (!pushed.success) throw new Error(`Initial migration to Neon failed: ${pushed.error}`);
-    } else {
-      const restored = await restoreAllFromNeon(local, { clearLocalFirst: true });
-      if (!restored.success) throw new Error(`Restore from Neon failed: ${restored.error}`);
+      if (neonUsers === 0 && localUsers > 0) {
+        // First ever boot on Neon: migrate whatever the local database file already contains.
+        logger.info(`🚚 [Neon] Neon is empty - migrating ${localUsers} existing local user(s) and their data into Neon...`);
+        const pushed = await pushAllLocalToNeon(local);
+        if (!pushed.success) throw new Error(`Initial migration to Neon failed: ${pushed.error}`);
+      } else {
+        const restored = await restoreAllFromNeon(local, { clearLocalFirst: true });
+        if (!restored.success) throw new Error(`Restore from Neon failed: ${restored.error}`);
+      }
+
+      setNeonWriteForwarding(true);
+      isCloudSynced = true;
+      lastSyncTimestamp = new Date().toISOString();
+      cloudSyncError = null;
+    } catch (err) {
+      const msg = errMessage(err) || String(err);
+      isCloudSynced = false;
+      cloudSyncError = msg;
+      setNeonWriteForwarding(false);
+      // In production (e.g. Render ephemeral disk), fail fast so we never serve an empty cache.
+      // In development/preview, keep the dev server alive on local SQLite without pushing stale writes to Neon.
+      if (process.env.NODE_ENV === 'production') {
+        throw err;
+      }
+      logger.warn(
+        `⚠️  [Neon] Could not reach Neon (${getMaskedNeonTarget()}): ${msg}. Continuing on local SQLite in development.`
+      );
     }
-
-    isCloudSynced = true;
-    lastSyncTimestamp = new Date().toISOString();
-    cloudSyncError = null;
   } else {
     logger.warn(
       '⚠️  [DB] DATABASE_URL is not set - using LOCAL SQLite only. Data will be LOST when the server restarts on ephemeral hosting (Render). Set DATABASE_URL to your Neon connection string.'
@@ -169,9 +184,13 @@ export async function triggerDatabaseSync(): Promise<{
     };
   }
   try {
+    if (!isCloudSynced) {
+      await connectNeon(2);
+    }
     await flushNeonWrites();
     const res = await pushAllLocalToNeon(dbInstance);
     if (res.success) {
+      setNeonWriteForwarding(true);
       isCloudSynced = true;
       lastSyncTimestamp = new Date().toISOString();
       cloudSyncError = null;
@@ -207,22 +226,31 @@ export async function restoreDatabaseFromCloud(): Promise<{
       status: getDatabaseStatus(),
     };
   }
-  await flushNeonWrites();
-  const res = await restoreAllFromNeon(dbInstance, { clearLocalFirst: true });
-  if (res.success) {
-    isCloudSynced = true;
-    lastSyncTimestamp = new Date().toISOString();
-    cloudSyncError = null;
-    return {
-      success: true,
-      message: `Restored ${res.totalRestored} record(s) from Neon`,
-      totalRestored: res.totalRestored,
-      counts: res.counts,
-      status: getDatabaseStatus(),
-    };
+  try {
+    if (!isCloudSynced) {
+      await connectNeon(2);
+    }
+    await flushNeonWrites();
+    const res = await restoreAllFromNeon(dbInstance, { clearLocalFirst: true });
+    if (res.success) {
+      setNeonWriteForwarding(true);
+      isCloudSynced = true;
+      lastSyncTimestamp = new Date().toISOString();
+      cloudSyncError = null;
+      return {
+        success: true,
+        message: `Restored ${res.totalRestored} record(s) from Neon`,
+        totalRestored: res.totalRestored,
+        counts: res.counts,
+        status: getDatabaseStatus(),
+      };
+    }
+    cloudSyncError = res.error || 'Restore failed';
+    return { success: false, message: `Restore from Neon failed: ${res.error}`, status: getDatabaseStatus() };
+  } catch (err) {
+    cloudSyncError = errMessage(err) || String(err);
+    return { success: false, message: `Restore from Neon exception: ${cloudSyncError}`, status: getDatabaseStatus() };
   }
-  cloudSyncError = res.error || 'Restore failed';
-  return { success: false, message: `Restore from Neon failed: ${res.error}`, status: getDatabaseStatus() };
 }
 
 export { flushNeonWrites };

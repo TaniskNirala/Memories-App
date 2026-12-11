@@ -1,13 +1,13 @@
 import exifr from 'exifr';
 
 // Client-side resizing (~2048px max dimension) and thumbnail (~400px) with resilient fallback
-export async function resizeImage(file: File): Promise<{ mainBlob: Blob; thumbBlob: Blob; width: number; height: number }> {
+export async function resizeImage(file: File): Promise<{ mainBlob: Blob; thumbBlob?: Blob; width: number; height: number }> {
   return new Promise((resolve) => {
     // If not an image or SVG/GIF, pass through directly
     if (!file.type.startsWith('image/') || file.type.includes('svg') || file.type.includes('gif')) {
       return resolve({
         mainBlob: file,
-        thumbBlob: file,
+        thumbBlob: file.type.includes('gif') ? file : undefined,
         width: 1200,
         height: 800,
       });
@@ -93,25 +93,25 @@ export async function resizeImage(file: File): Promise<{ mainBlob: Blob; thumbBl
 
         cleanup();
 
-        const thumbBlob = await new Promise<Blob>((res) => {
+        const thumbBlob = await new Promise<Blob | undefined>((res) => {
           try {
-            thumbCanvas.toBlob((b) => res(b || file), 'image/jpeg', 0.88);
+            thumbCanvas.toBlob((b) => res(b || undefined), 'image/jpeg', 0.88);
           } catch {
-            res(file);
+            res(undefined);
           }
         });
 
         resolve({
           mainBlob: mainBlob || file,
-          thumbBlob: thumbBlob || file,
+          thumbBlob,
           width: targetWidth,
           height: targetHeight,
         });
-      } catch (err) {
+      } catch {
         cleanup();
         resolve({
           mainBlob: file,
-          thumbBlob: file,
+          thumbBlob: undefined,
           width: 1200,
           height: 800,
         });
@@ -120,9 +120,11 @@ export async function resizeImage(file: File): Promise<{ mainBlob: Blob; thumbBl
 
     img.onerror = () => {
       cleanup();
+      // Browser cannot decode this format (e.g., HEIC/TIFF/RAW). Do NOT return raw bytes as
+      // thumbBlob — let the server convert the main file and generate a real JPEG thumbnail!
       resolve({
         mainBlob: file,
-        thumbBlob: file,
+        thumbBlob: undefined,
         width: 1200,
         height: 800,
       });

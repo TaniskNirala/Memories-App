@@ -1,7 +1,8 @@
 import React from 'react';
 import { FeedItem, SinglePostFeedItem } from '../../types/index.ts';
-import { Sparkles, Images, Play, Maximize2, Grid } from 'lucide-react';
-import { isVideoMedia, getVideoPosterUrl } from '../../utils/videoThumbnail.ts';
+import { Sparkles, Images, Play, Maximize2, Grid, Music } from 'lucide-react';
+import { isVideoMedia, isAudioMedia, getVideoPosterUrl } from '../../utils/videoThumbnail.ts';
+import { withCompatParam, triggerVideoCompatFallback } from '../../utils/mediaCompat.ts';
 import { TgDeletedBadge } from '../TgDeletedBadge.tsx';
 
 export interface PostCollageProps {
@@ -23,24 +24,43 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
     );
   }
 
-  const handleImageError = (e: React.SyntheticEvent<HTMLImageElement>, storageKey?: string) => {
+  const handleImageError = (
+    e: React.SyntheticEvent<HTMLImageElement>,
+    thumbKey?: string | null,
+    fullStorageKey?: string | null
+  ) => {
     const target = e.currentTarget;
     const stage = target.dataset.fallbackStage || '0';
-    if (stage === '0' && storageKey) {
-      target.dataset.fallbackStage = '1';
-      // If thumb failed, try full res; if full res failed, try thumb
-      const altKey = storageKey.includes('_thumb')
-        ? storageKey.replace('_thumb', '')
-        : storageKey.replace(/(\.[a-zA-Z0-9]+)$/, '_thumb$1');
-      target.src = `/api/storage/view?key=${encodeURIComponent(altKey)}`;
-    } else if (stage === '1' && storageKey) {
+    const currentSrc = target.currentSrc || target.src;
+
+    // Stage 0: retry current URL with ?compat=1 so server converts raw HEIC/TIFF/RAW bytes on the fly
+    if (stage === '0' && currentSrc && !currentSrc.startsWith('data:')) {
+      const compatUrl = withCompatParam(currentSrc);
+      if (compatUrl && compatUrl !== currentSrc) {
+        target.dataset.fallbackStage = '1';
+        target.src = compatUrl;
+        return;
+      }
+    }
+
+    // Stage 1: fall back from thumbnail to full storageKey (or vice versa) with ?compat=1
+    if ((stage === '0' || stage === '1') && fullStorageKey && fullStorageKey !== thumbKey) {
       target.dataset.fallbackStage = '2';
-      target.src = `/api/storage/view?key=${encodeURIComponent(storageKey)}`;
-    } else if (stage === '2' && storageKey) {
+      target.src = withCompatParam(`/api/storage/view?key=${encodeURIComponent(fullStorageKey)}`);
+      return;
+    }
+
+    // Stage 2: for local disk keys only (never tg:/tgmsg: keys), try /uploads with ?compat=1
+    const fallbackKey = fullStorageKey || thumbKey;
+    if ((stage === '0' || stage === '1' || stage === '2') && fallbackKey && !fallbackKey.startsWith('tg:') && !fallbackKey.startsWith('tgmsg:')) {
       target.dataset.fallbackStage = '3';
-      const clean = storageKey.replace(/^[/\\]+/, '').replace(/^uploads[/\\]+/, '');
-      target.src = `/uploads/${clean}`;
-    } else if (stage !== '4') {
+      const clean = fallbackKey.replace(/^[/\\]+/, '').replace(/^uploads[/\\]+/, '');
+      target.src = withCompatParam(`/uploads/${clean}`);
+      return;
+    }
+
+    // Stage 3: clean placeholder
+    if (stage !== '4') {
       target.dataset.fallbackStage = '4';
       target.src =
         'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600"><rect width="100%" height="100%" fill="%23181829"/><circle cx="400" cy="270" r="45" fill="%23f59e0b" opacity="0.2"/><path d="M370 295 L400 245 L430 295 Z" fill="%23f59e0b" opacity="0.8"/><circle cx="430" cy="245" r="9" fill="%23f43f5e" opacity="0.8"/></svg>';
@@ -52,6 +72,18 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
     alt: string,
     imgClassName: string
   ) => {
+    if (isAudioMedia(f)) {
+      return (
+        <>
+          <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-neutral-800 to-neutral-950 text-amber-400 p-3 text-center gap-1.5">
+            <Music className="w-7 h-7" />
+            <span className="text-[10px] font-semibold text-white/85 uppercase tracking-wider">Audio Clip</span>
+          </div>
+          {f.tgDeleted && <TgDeletedBadge compact />}
+        </>
+      );
+    }
+
     if (isVideoMedia(f)) {
       const posterUrl = getVideoPosterUrl(f);
       return (
@@ -63,7 +95,7 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
               loading={imgLoading}
               decoding="async"
               referrerPolicy="no-referrer"
-              onError={(e) => handleImageError(e, f.thumbKey || f.storageKey)}
+              onError={(e) => handleImageError(e, f.thumbKey, f.storageKey)}
               className={imgClassName}
             />
           ) : (
@@ -72,6 +104,10 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
               muted
               playsInline
               preload="none"
+              onError={(e) => triggerVideoCompatFallback(e.currentTarget)}
+              onLoadedMetadata={(e) => {
+                if (e.currentTarget.videoWidth === 0) triggerVideoCompatFallback(e.currentTarget);
+              }}
               className={imgClassName}
             />
           )}
@@ -96,7 +132,7 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
           loading={imgLoading}
           decoding="async"
           referrerPolicy="no-referrer"
-          onError={(e) => handleImageError(e, f.thumbKey || f.storageKey)}
+          onError={(e) => handleImageError(e, f.thumbKey, f.storageKey)}
           className={imgClassName}
         />
         {f.tgDeleted && <TgDeletedBadge compact />}
@@ -104,9 +140,49 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
     );
   };
 
-  // 1 photo or video: Full width
+  // 1 photo, video, or audio: Full width
   if (count === 1) {
     const f = files[0];
+    if (isAudioMedia(f)) {
+      return (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="relative w-full rounded-xl overflow-hidden bg-gradient-to-br from-neutral-900 to-neutral-950 border border-[var(--border-color)] p-4 mb-3 flex flex-col gap-2.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-amber-400">
+              <Music className="w-4 h-4" />
+              <span className="text-xs font-semibold text-white">{item.caption || 'Audio Memory'}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenViewer(item, 0, 'expanded')}
+              className="px-2.5 py-1 rounded-full bg-white/10 hover:bg-white/20 text-white text-[11px] font-medium flex items-center gap-1 transition cursor-pointer"
+            >
+              <Maximize2 className="w-3 h-3 text-amber-400" />
+              <span>Expand</span>
+            </button>
+          </div>
+          <audio
+            src={f.viewUrl}
+            controls
+            className="w-full"
+            onError={(e) => {
+              const el = e.currentTarget;
+              if (el.dataset.compatTried) return;
+              const compat = withCompatParam(el.currentSrc || el.src);
+              if (compat && compat !== (el.currentSrc || el.src)) {
+                el.dataset.compatTried = '1';
+                el.src = compat;
+                el.load();
+              }
+            }}
+          />
+          {f.tgDeleted && <TgDeletedBadge position="top-left" />}
+        </div>
+      );
+    }
+
     if (isVideoMedia(f)) {
       const posterUrl = getVideoPosterUrl(f);
       return (
@@ -118,6 +194,10 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
             playsInline
             preload={posterUrl ? 'none' : 'metadata'}
             onClick={(e) => e.stopPropagation()}
+            onError={(e) => triggerVideoCompatFallback(e.currentTarget)}
+            onLoadedMetadata={(e) => {
+              if (e.currentTarget.videoWidth === 0) triggerVideoCompatFallback(e.currentTarget);
+            }}
             className="w-full h-full object-contain bg-black"
           />
           <button
@@ -149,7 +229,7 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
           decoding="async"
           fetchPriority={priority ? 'high' : 'auto'}
           referrerPolicy="no-referrer"
-          onError={(e) => handleImageError(e, f.thumbKey || f.storageKey)}
+          onError={(e) => handleImageError(e, f.thumbKey, f.storageKey)}
           className="w-full h-full object-cover sm:group-hover/media:scale-[1.02] transition-transform duration-300"
         />
         {f.tgDeleted && <TgDeletedBadge />}

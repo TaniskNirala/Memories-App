@@ -65,8 +65,16 @@ export const ProfilePage: React.FC = () => {
 
   const handleAvatarUpload = async (file: File) => {
     setAvatarMsg(null);
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      setAvatarMsg({ tone: 'error', text: 'Pick a PNG, JPEG or WebP image' });
+    const lowerName = file.name.toLowerCase();
+    if (
+      file.type === 'image/svg+xml' ||
+      file.type === 'image/gif' ||
+      lowerName.endsWith('.svg') ||
+      lowerName.endsWith('.gif') ||
+      lowerName.endsWith('.html') ||
+      lowerName.endsWith('.htm')
+    ) {
+      setAvatarMsg({ tone: 'error', text: 'Pick a still photo (JPEG, PNG, WebP, HEIC, TIFF or RAW)' });
       return;
     }
     if (file.size > 2 * MB) {
@@ -244,13 +252,13 @@ export const ProfilePage: React.FC = () => {
             <div className="min-w-0 flex-1">
               <p className="text-[11.5px] font-bold">Profile photo</p>
               <p className="mt-0.5 text-[10px] leading-relaxed text-[var(--text-muted)]">
-                PNG, JPEG or WebP up to 2 MB. Falls back to your colour initials.
+                JPEG, PNG, WebP, HEIC or TIFF up to 2 MB. Non-web photos are converted automatically.
               </p>
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <input
                   ref={avatarInputRef}
                   type="file"
-                  accept="image/png,image/jpeg,image/webp"
+                  accept="image/*,.heic,.heif,.hif,.tif,.tiff,.bmp,.dng,.cr2,.nef,.arw,.avif,.webp,.jpg,.jpeg,.png"
                   className="hidden"
                   onChange={(e) => {
                     const f = e.target.files?.[0];

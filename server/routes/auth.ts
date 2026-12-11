@@ -14,6 +14,8 @@ import { hashToken } from '../security/tokens.ts';
 import { createSession, clearSessionCookie } from '../security/session.ts';
 import { MB } from '../limits.ts';
 import { logger, errMessage } from '../logger.ts';
+import { isAllowedImageUploadMime, isAllowedMediaName, mimeFromName, safeExtension } from '../security/media.ts';
+import { makeWebCompatible } from '../media/transcode.ts';
 import type { UsersRow } from '../rows.ts';
 import type { Row } from '../rows.ts';
 
@@ -45,14 +47,24 @@ const avatarUpload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, avatarDir),
     filename: (_req, file, cb) => {
-      const ext = ['.png', '.jpg', '.jpeg', '.webp'].includes(path.extname(file.originalname).toLowerCase())
-        ? path.extname(file.originalname).toLowerCase()
-        : '.jpg';
+      const ext = safeExtension(file.originalname, '.jpg');
       cb(null, `${Date.now()}_${crypto.randomUUID()}${ext}`);
     },
   }),
   limits: { fileSize: 2 * MB, files: 1 },
-  fileFilter: (_req, file, cb) => cb(null, ['image/png', 'image/jpeg', 'image/webp'].includes(file.mimetype)),
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    if (ext === '.gif' || file.mimetype === 'image/gif') {
+      cb(null, false);
+      return;
+    }
+    const extOk = !ext || isAllowedMediaName(file.originalname);
+    const byExt = mimeFromName(file.originalname);
+    if (byExt && (!file.mimetype || file.mimetype === 'application/octet-stream' || !isAllowedImageUploadMime(file.mimetype))) {
+      file.mimetype = byExt;
+    }
+    cb(null, extOk && file.mimetype !== 'image/gif' && isAllowedImageUploadMime(file.mimetype));
+  },
 });
 
 // Multer failures must surface as JSON (a bare 500 HTML page breaks the UI)
@@ -404,10 +416,12 @@ authRouter.post('/avatar', handleAvatarUpload, async (req: AuthenticatedRequest,
   if (!req.user) {
     return res.status(401).json({ error: 'Not authenticated' });
   }
-  const file = (req as Request & { file?: unknown }).file as { filename: string; path: string; mimetype: string; originalname: string } | undefined;
+  const file = (req as Request & { file?: Express.Multer.File }).file;
   if (!file) {
-    return res.status(400).json({ error: 'Pick a PNG, JPEG or WebP image under 2 MB' });
+    return res.status(400).json({ error: 'Pick an image under 6 MB' });
   }
+
+  await makeWebCompatible(file);
 
   const storageKey = `avatars/${file.filename}`;
   let finalKey = storageKey;

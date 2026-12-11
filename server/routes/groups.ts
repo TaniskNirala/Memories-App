@@ -9,6 +9,8 @@ import { avatarUrlFor } from '../security/avatars.ts';
 import { getStorageAdapter } from '../storage/index.ts';
 import { MB } from '../limits.ts';
 import { logger, errMessage } from '../logger.ts';
+import { isAllowedImageUploadMime, isAllowedMediaName, mimeFromName, safeExtension } from '../security/media.ts';
+import { makeWebCompatible } from '../media/transcode.ts';
 
 export const groupsRouter = Router();
 
@@ -39,14 +41,20 @@ const circleImageUpload = multer({
   storage: multer.diskStorage({
     destination: (_req, _file, cb) => cb(null, circleImageDir),
     filename: (_req, file, cb) => {
-      const ext = ['.png', '.jpg', '.jpeg', '.webp'].includes(path.extname(file.originalname).toLowerCase())
-        ? path.extname(file.originalname).toLowerCase()
-        : '.jpg';
+      const ext = safeExtension(file.originalname, '.jpg');
       cb(null, `${Date.now()}_${crypto.randomUUID()}${ext}`);
     },
   }),
-  limits: { fileSize: 4 * MB, files: 1 },
-  fileFilter: (_req, file, cb) => cb(null, ['image/png', 'image/jpeg', 'image/webp'].includes(file.mimetype)),
+  limits: { fileSize: 8 * MB, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '');
+    const extOk = !ext || isAllowedMediaName(file.originalname);
+    const byExt = mimeFromName(file.originalname);
+    if (byExt && (!file.mimetype || file.mimetype === 'application/octet-stream' || !isAllowedImageUploadMime(file.mimetype))) {
+      file.mimetype = byExt;
+    }
+    cb(null, extOk && isAllowedImageUploadMime(file.mimetype));
+  },
 });
 
 function canEditCircleImages(
@@ -391,11 +399,13 @@ groupsRouter.post('/:id/image/:kind', loadEditableCircle, handleCircleImageUploa
   const group = res.locals.circle as CircleImageRow;
   const kind = res.locals.kind as CircleImageKind;
   const column = circleImageColumn(kind);
-  const file = (req as Request & { file?: { filename: string; path: string; mimetype: string; originalname: string } }).file;
+  const file = (req as Request & { file?: Express.Multer.File }).file;
 
   if (!file) {
-    return res.status(400).json({ error: 'Pick a PNG, JPEG or WebP image under 4 MB' });
+    return res.status(400).json({ error: 'Pick an image under 8 MB' });
   }
+
+  await makeWebCompatible(file);
 
   const storageKey = `circles/${file.filename}`;
   let finalKey = storageKey;

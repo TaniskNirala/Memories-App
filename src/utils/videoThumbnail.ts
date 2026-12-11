@@ -1,5 +1,5 @@
-const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|mkv|avi|ogv|3gp)(\?|#|$)/i;
-const AUDIO_EXT_RE = /\.(mp3|m4a|wav|ogg|aac|flac)(\?|#|$)/i;
+const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|mkv|avi|ogv|3gp|3g2|wmv|flv|f4v|mpg|mpeg|mpe|ts|mts|m2ts|vob|asf|divx|rmvb|hevc|h265)(\?|#|$)/i;
+const AUDIO_EXT_RE = /\.(mp3|m4a|wav|ogg|oga|opus|aac|flac|amr|wma|aiff|aif|caf|alac|mka)(\?|#|$)/i;
 
 export interface MediaLike {
   fileType?: string;
@@ -88,8 +88,11 @@ export async function extractVideoThumbnail(
 
     const captureFrame = () => {
       try {
-        const vw = video.videoWidth || 1280;
-        const vh = video.videoHeight || 720;
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        // If the browser could only decode the audio track (e.g. HEVC/MKV/AVI),
+        // videoWidth is 0 — abort so the server generates a real frame after transcoding.
+        if (!vw || !vh) return finish(null);
         const maxThumbDim = 960;
         let tw = vw;
         let th = vh;
@@ -123,6 +126,10 @@ export async function extractVideoThumbnail(
     };
 
     video.onloadedmetadata = () => {
+      if (!video.videoWidth || !video.videoHeight) {
+        finish(null);
+        return;
+      }
       try {
         const targetTime =
           Number.isFinite(video.duration) && video.duration > 0.4

@@ -1,6 +1,13 @@
-import { normalizeMediaFiles } from '../utils/mediaCompat.ts';
+import {
+  ALL_MEDIA_ACCEPT,
+  extOf,
+  fetchServerPreviewUrl,
+  needsServerPreview,
+  normalizeMediaFiles,
+  willNeedServerConversion,
+} from '../utils/mediaCompat.ts';
 import React, { useState, useRef, useEffect } from 'react';
-import { X, Upload, CheckCircle2, AlertCircle, RefreshCw, Calendar, Users, Sparkles, Crop, Copy, Layers, Images, Play } from 'lucide-react';
+import { X, Upload, CheckCircle2, AlertCircle, RefreshCw, Calendar, Users, Sparkles, Crop, Copy, Layers, Images, Play, Music } from 'lucide-react';
 import exifr from 'exifr';
 import { Group } from '../types/index.ts';
 import { apiFetch } from '../context/AuthContext.tsx';
@@ -24,8 +31,11 @@ interface QueuedFile {
   id: string;
   file: File;
   previewUrl: string;
-  status: 'pending' | 'resizing' | 'uploading' | 'done' | 'error';
+  status: 'pending' | 'resizing' | 'uploading' | 'converting' | 'done' | 'error';
   progress: number;
+  stageLabel?: string;
+  needsConversion?: boolean;
+  previewPending?: boolean;
   mainBlob?: Blob;
   thumbBlob?: Blob;
   mainStorageKey?: string;
@@ -254,18 +264,23 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     }
     if (validFiles.length === 0) return;
 
-    const newFiles: QueuedFile[] = validFiles.map((f) => ({
-      id: crypto.randomUUID(),
-      file: f,
-      previewUrl: URL.createObjectURL(f),
-      status: 'pending' as const,
-      progress: 0,
-      hasImagePreview: f.type.startsWith('image/'),
-    }));
+    const newFiles: QueuedFile[] = validFiles.map((f) => {
+      const serverPreview = needsServerPreview(f);
+      return {
+        id: crypto.randomUUID(),
+        file: f,
+        previewUrl: serverPreview ? '' : URL.createObjectURL(f),
+        status: 'pending' as const,
+        progress: 0,
+        needsConversion: willNeedServerConversion(f),
+        previewPending: serverPreview,
+        hasImagePreview: f.type.startsWith('image/') && !serverPreview,
+      };
+    });
 
     setQueue((prev) => [...prev, ...newFiles]);
 
-    // Extract real JPEG poster frames for any selected videos in background
+    // Extract real JPEG poster frames for videos and server JPEG previews for HEIC/TIFF/RAW images
     for (const qItem of newFiles) {
       if (qItem.file.type.startsWith('video/')) {
         extractVideoThumbnail(qItem.file).then((thumb) => {
@@ -280,6 +295,21 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                     width: thumb.width,
                     height: thumb.height,
                     hasImagePreview: true,
+                  }
+                : item
+            )
+          );
+        });
+      } else if (qItem.previewPending) {
+        fetchServerPreviewUrl(qItem.file).then((url) => {
+          setQueue((prev) =>
+            prev.map((item) =>
+              item.id === qItem.id
+                ? {
+                    ...item,
+                    previewUrl: url || item.previewUrl,
+                    hasImagePreview: Boolean(url),
+                    previewPending: false,
                   }
                 : item
             )
@@ -477,9 +507,12 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             formData.append('height', String(item.height || 800));
 
             const data = await uploadFileWithProgress(formData, {
-              useTwoPhaseSse: storageCaps?.backend === 'telegram',
-              onProgress: (pct) => {
+              useTwoPhaseSse: true,
+              expectConversion: Boolean(item.needsConversion),
+              onProgress: (pct, phase, info) => {
                 item.progress = pct;
+                item.status = phase === 'converting' ? 'converting' : 'uploading';
+                item.stageLabel = info?.label;
                 setQueue([...processedQueue]);
               },
             });
@@ -487,6 +520,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             item.mainStorageKey = data.storageKey;
             item.thumbStorageKey = data.thumbKey;
             item.status = 'done';
+            item.stageLabel = undefined;
             item.progress = 100;
             setQueue([...processedQueue]);
 
@@ -688,7 +722,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               type="file"
               ref={fileInputRef}
               multiple
-              accept="image/*,video/*,audio/*,.heic,.heif,.tif,.tiff,.mkv,.avi,.3gp,.wmv,.flv,.mts,.m2ts,.mpg"
+              accept={ALL_MEDIA_ACCEPT}
               className="hidden"
               onChange={handleFilesSelected}
             />
@@ -721,8 +755,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   </p>
                   <p className="text-[11px] text-[var(--text-muted)] mt-1">
                     {storageCaps
-                      ? `Original quality preserved • Up to ${storageCaps.maxFileSizeLabel} per file • Auto-detects EXIF date`
-                      : 'Ultra-HD 4K clarity preserved • Auto-detects date taken from EXIF'}
+                      ? `All photo, RAW, video & audio formats supported • Up to ${storageCaps.maxFileSizeLabel} per file`
+                      : 'All photo, RAW, video & audio formats supported • Auto-converts HEIC & HEVC'}
                   </p>
                 </div>
                 <span className="px-3.5 py-1.5 rounded-full bg-[var(--bg-surface-elevated)] border border-[var(--border-color)] text-xs font-semibold text-[var(--text-primary)] group-hover:border-amber-400 transition shadow-xs">
@@ -750,13 +784,64 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   </button>
                 </div>
 
+                {/* Live conversion / upload progress banner */}
+                {isProcessing && (() => {
+                  const convertingItem = queue.find((q) => q.status === 'converting');
+                  const activeItem = convertingItem || queue.find((q) => q.status === 'uploading' || q.status === 'resizing');
+                  const totalPct = Math.round(
+                    queue.reduce((acc, q) => acc + (q.status === 'done' ? 100 : q.progress || 0), 0) /
+                      Math.max(1, queue.length)
+                  );
+                  const doneCount = queue.filter((q) => q.status === 'done').length;
+                  const bannerLabel = convertingItem
+                    ? convertingItem.stageLabel || `Converting ${convertingItem.file.name} for web…`
+                    : activeItem?.stageLabel || `Uploading ${Math.min(doneCount + 1, queue.length)} of ${queue.length}…`;
+                  const isConv = Boolean(convertingItem);
+                  return (
+                    <div
+                      className={`p-3 rounded-xl border space-y-1.5 transition-colors ${
+                        isConv
+                          ? 'bg-amber-500/10 border-amber-500/35 text-[var(--text-primary)]'
+                          : 'bg-[var(--bg-surface)] border-[var(--border-color)] text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="flex items-center gap-2 font-semibold truncate">
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 shrink-0 animate-spin ${isConv ? 'text-amber-500' : 'text-sky-400'}`}
+                          />
+                          <span className="truncate">{bannerLabel}</span>
+                        </span>
+                        <span className="font-mono text-[11px] font-bold shrink-0">{Math.max(2, totalPct)}%</span>
+                      </div>
+                      <div className="w-full h-2 rounded-full bg-[var(--bg-surface-elevated)] overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-200 ${
+                            isConv
+                              ? 'bg-gradient-to-r from-amber-400 via-amber-500 to-orange-500'
+                              : 'bg-gradient-to-r from-sky-400 to-indigo-500'
+                          }`}
+                          style={{ width: `${Math.max(5, Math.min(100, totalPct))}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
-                  {queue.map((item) => (
+                  {queue.map((item) => {
+                    const extLabel = extOf(item.file.name).toUpperCase() || 'MEDIA';
+                    return (
                     <div
                       key={item.id}
                       className="relative aspect-square rounded-xl overflow-hidden bg-neutral-900 border border-[var(--border-color)] group"
                     >
-                      {item.file.type.startsWith('video/') && !item.hasImagePreview ? (
+                      {item.file.type.startsWith('audio/') ? (
+                        <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-neutral-800 to-neutral-950 text-amber-400 p-2 text-center gap-1">
+                          <Music className="w-6 h-6" />
+                          <span className="text-[9px] font-mono text-white/80 line-clamp-1">{item.file.name}</span>
+                        </div>
+                      ) : item.file.type.startsWith('video/') && !item.hasImagePreview && !item.needsConversion ? (
                         <video
                           src={item.previewUrl}
                           muted
@@ -764,18 +849,43 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                           preload="metadata"
                           className="w-full h-full object-cover"
                         />
-                      ) : (
+                      ) : item.hasImagePreview && item.previewUrl ? (
                         <img
                           src={item.previewUrl}
                           alt="Preview"
                           className="w-full h-full object-cover"
                         />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-neutral-800 to-neutral-950 text-amber-300 p-2 text-center gap-1">
+                          {item.previewPending ? (
+                            <>
+                              <RefreshCw className="w-4 h-4 animate-spin text-amber-400" />
+                              <span className="text-[9px] font-mono text-white/80">Previewing {extLabel}…</span>
+                            </>
+                          ) : (
+                            <>
+                              <Sparkles className="w-4 h-4 text-amber-400" />
+                              <span className="text-[10px] font-mono font-bold text-white">{extLabel}</span>
+                              <span className="text-[8.5px] text-white/70">Auto-convert</span>
+                            </>
+                          )}
+                        </div>
                       )}
 
                       {item.file.type.startsWith('video/') && (
                         <div className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/75 text-white text-[9px] font-bold uppercase tracking-wider flex items-center gap-0.5 z-10">
                           <Play className="w-2.5 h-2.5 fill-current text-amber-400" />
                           <span>Video</span>
+                        </div>
+                      )}
+
+                      {item.needsConversion && item.status === 'pending' && (
+                        <div
+                          className={`absolute ${
+                            item.file.type.startsWith('video/') ? 'top-1 left-1' : 'bottom-1 right-1'
+                          } px-1.5 py-0.5 rounded bg-amber-500/95 text-neutral-950 text-[8.5px] font-bold uppercase tracking-wider z-10 shadow-xs`}
+                        >
+                          {extLabel} → Web
                         </div>
                       )}
 
@@ -790,12 +900,30 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                       {/* Status Badges */}
                       {item.status === 'resizing' && (
                         <div className="absolute inset-0 bg-black/60 flex items-center justify-center text-white text-[10px]">
-                          <span className="animate-pulse">Optimizing...</span>
+                          <span className="animate-pulse">Preparing…</span>
+                        </div>
+                      )}
+                      {item.status === 'converting' && (
+                        <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-white gap-1 px-2 text-center">
+                          <RefreshCw className="w-4 h-4 animate-spin text-amber-400" />
+                          <span className="text-[9.5px] font-semibold text-amber-300 leading-tight">
+                            Converting…
+                          </span>
+                          <span className="text-[10px] font-mono font-bold text-amber-200">
+                            {Math.max(1, Math.min(99, item.progress))}%
+                          </span>
+                          <div className="w-full h-1.5 rounded-full bg-white/15 overflow-hidden">
+                            <div
+                              className="h-full bg-amber-400 transition-all duration-150"
+                              style={{ width: `${Math.max(6, Math.min(100, item.progress))}%` }}
+                            />
+                          </div>
                         </div>
                       )}
                       {item.status === 'uploading' && (
                         <div className="absolute inset-0 bg-black/70 flex flex-col items-center justify-center text-white gap-1 px-2">
                           <RefreshCw className="w-4 h-4 animate-spin text-sky-400" />
+                          <span className="text-[9px] font-medium text-white/80">Uploading…</span>
                           <span className="text-[10px] font-mono font-bold text-sky-300">
                             {Math.max(1, Math.min(99, item.progress))}%
                           </span>
@@ -821,7 +949,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
                       {!isProcessing && item.status !== 'done' && (
                         <div className="absolute top-1 right-1 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition z-10">
-                          {item.file.type.startsWith('image/') && (
+                          {item.file.type.startsWith('image/') && item.hasImagePreview && item.previewUrl && (
                             <button
                               type="button"
                               onClick={() => setEditingQueueItemId(item.id)}
@@ -842,7 +970,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                         </div>
                       )}
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
 
                 {/* Upload Structure Choice (Grouped Album vs Individual Posts) */}
@@ -1105,7 +1234,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             {isProcessing ? (
               <>
                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                <span>Uploading...</span>
+                <span>{queue.some((q) => q.status === 'converting') ? 'Converting…' : 'Uploading…'}</span>
               </>
             ) : (
               <span>Share Memory</span>

@@ -15,6 +15,7 @@ import {
 import { Group } from '../types/index.ts';
 import { apiFetch, useAuth } from '../context/AuthContext.tsx';
 import { errMessage } from '../lib/errors.ts';
+import { needsServerPreview, fetchServerPreviewUrl } from '../utils/mediaCompat.ts';
 
 export type CircleImageKind = 'icon' | 'banner';
 
@@ -472,27 +473,35 @@ export const CircleImageEditorModal: React.FC<CircleImageEditorModalProps> = ({
     });
   };
 
-  const handleFilePick = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
     if (files.length === 0) return;
 
     setError(null);
 
+    const resolvePreviewUrl = async (f: File): Promise<string> => {
+      if (needsServerPreview(f)) {
+        const converted = await fetchServerPreviewUrl(f);
+        if (converted) {
+          objectUrlsRef.current.push(converted);
+          return converted;
+        }
+      }
+      const u = URL.createObjectURL(f);
+      objectUrlsRef.current.push(u);
+      return u;
+    };
+
     if (kind === 'icon' && files.length >= 2) {
-      const picked = files.slice(0, 4).map((f) => {
-        const u = URL.createObjectURL(f);
-        objectUrlsRef.current.push(u);
-        return u;
-      });
+      const picked = await Promise.all(files.slice(0, 4).map(resolvePreviewUrl));
       setIconMode('collage');
       setCollageUrls(picked);
       setCropSourceUrl(null);
       return;
     }
 
-    const u = URL.createObjectURL(files[0]);
-    objectUrlsRef.current.push(u);
+    const u = await resolvePreviewUrl(files[0]);
     setCropSourceUrl(u);
   };
 
@@ -896,7 +905,7 @@ export const CircleImageEditorModal: React.FC<CircleImageEditorModalProps> = ({
                     <input
                       ref={fileInputRef}
                       type="file"
-                      accept="image/png,image/jpeg,image/webp"
+                      accept="image/*,.heic,.heif,.hif,.tif,.tiff,.bmp,.dng,.cr2,.nef,.arw,.avif,.webp,.jpg,.jpeg,.png"
                       multiple={kind === 'icon'}
                       onChange={handleFilePick}
                       className="hidden"
@@ -909,7 +918,7 @@ export const CircleImageEditorModal: React.FC<CircleImageEditorModalProps> = ({
                         ? 'Choose 1 photo to crop, or 2–4 photos for an automatic collage'
                         : 'Choose a photo from your device to crop as the 3:1 banner'}
                     </p>
-                    <p className="text-[11px] text-[var(--text-muted)]">PNG, JPEG or WebP up to 4 MB</p>
+                    <p className="text-[11px] text-[var(--text-muted)]">JPEG, PNG, WebP, HEIC, TIFF or RAW up to 8 MB</p>
                   </div>
                 ) : (
                   <div className="space-y-3">

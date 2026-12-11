@@ -77,8 +77,8 @@ function createS3FallbackAdapter(): S3StorageAdapter | null {
 export function isCloudStorageBackend(): boolean {
   const backend = (process.env.STORAGE_BACKEND || '').toLowerCase().trim();
   if (backend === 'local') return false;
-  if (backend === 'telegram' || backend === 'tg') return true;
-  if (backend === 's3' || backend === 'r2' || backend === 'b2' || backend === 'backblaze') return true;
+  if (backend === 'telegram' || backend === 'tg') return hasTelegramCredentials() || Boolean(createS3FallbackAdapter());
+  if (backend === 's3' || backend === 'r2' || backend === 'b2' || backend === 'backblaze') return Boolean(createS3FallbackAdapter());
   if (hasTelegramCredentials()) return true;
   return Boolean(process.env.S3_BUCKET || process.env.B2_BUCKET || process.env.B2_BUCKET_NAME);
 }
@@ -134,8 +134,8 @@ export function getStorageAdapter(): StorageAdapter {
   const localExplicit = backend === 'local';
   const hasTg = hasTelegramCredentials();
 
-  // Prefer Telegram when explicitly set OR when Telegram credentials exist and another backend wasn't forced
-  if (telegramExplicit || (!s3Explicit && !localExplicit && hasTg)) {
+  // Prefer Telegram when explicitly set (with credentials) OR when Telegram credentials exist and another backend wasn't forced
+  if ((telegramExplicit && hasTg) || (!s3Explicit && !localExplicit && hasTg)) {
     const tgEnv = readTelegramEnv();
     const telegramAdapter = new TelegramStorageAdapter({
       botToken: tgEnv.botToken,

@@ -1,3 +1,7 @@
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
 export function isDeleteProtected(): boolean {
   // Deletion is enabled by default so users can manage and delete memories, photos, and albums.
   // Can be explicitly protected by setting PROTECT_DELETE=true if desired.
@@ -58,5 +62,36 @@ export function resolveServerHost(
       if (val) return val;
     }
   }
-  return env.HOST || '0.0.0.0';
+  const configured = (env.HOST || '').trim();
+  // On Render, external port detection requires binding 0.0.0.0 rather than loopback
+  if (env.RENDER && (!configured || configured === 'localhost' || configured === '127.0.0.1')) {
+    return '0.0.0.0';
+  }
+  return configured || '0.0.0.0';
+}
+
+/**
+ * Serves prebuilt static `dist/` in production OR on Render whenever `dist/index.html` exists
+ * (prevents accidentally booting Vite dev middleware on Render if NODE_ENV wasn't set).
+ */
+export function shouldServeStaticDist(
+  hasDist: boolean,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (env.NODE_ENV === 'production') return true;
+  if (env.RENDER && hasDist) return true;
+  return false;
+}
+
+/** Symlink-safe check for whether `moduleUrl` is the direct Node/tsx entrypoint. */
+export function isMainEntrypoint(moduleUrl: string, argv1: string | undefined = process.argv[1]): boolean {
+  if (!argv1) return false;
+  const selfPath = fileURLToPath(moduleUrl);
+  const resolvedArg = path.resolve(argv1);
+  if (selfPath === resolvedArg) return true;
+  try {
+    return fs.realpathSync(selfPath) === fs.realpathSync(resolvedArg);
+  } catch {
+    return false;
+  }
 }

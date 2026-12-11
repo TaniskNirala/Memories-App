@@ -107,8 +107,9 @@ export function getPool(): pg.Pool {
     ssl: useSsl ? { rejectUnauthorized: false } : false,
     max: 5,
     idleTimeoutMillis: 30_000,
-    // Neon can take a few seconds to wake from scale-to-zero; keep dev fast so pre-warming doesn't time out
-    connectionTimeoutMillis: process.env.NODE_ENV === 'production' ? 25_000 : 8_000,
+    // Neon can take a few seconds to wake from scale-to-zero; keep timeouts bounded so startup never stalls indefinitely
+    connectionTimeoutMillis: process.env.NODE_ENV === 'production' ? 15_000 : 8_000,
+    query_timeout: process.env.NODE_ENV === 'production' ? 30_000 : 12_000,
     keepAlive: true,
   });
 
@@ -385,6 +386,9 @@ export async function ensureNeonSchema(): Promise<void> {
   const client = await getPool().connect();
   try {
     await client.query('BEGIN');
+    // Bound lock waits and DDL execution so overlapping deploys can never deadlock boot
+    await client.query("SET LOCAL lock_timeout = '10s'");
+    await client.query("SET LOCAL statement_timeout = '30s'");
     // Transaction-scoped lock: released automatically on COMMIT/ROLLBACK (works with pooled connections)
     await client.query('SELECT pg_advisory_xact_lock(727274)');
     for (const stmt of SCHEMA_STATEMENTS) {
@@ -406,7 +410,7 @@ export async function ensureNeonSchema(): Promise<void> {
 
 /** Connects (with retries for Neon cold starts) and makes sure the schema exists. */
 export async function connectNeon(
-  maxAttempts = process.env.NODE_ENV === 'production' ? 6 : 2
+  maxAttempts = process.env.NODE_ENV === 'production' ? 4 : 2
 ): Promise<void> {
   let lastErr: unknown = null;
   const delayBase = process.env.NODE_ENV === 'production' ? 1500 : 800;

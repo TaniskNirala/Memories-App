@@ -1,10 +1,10 @@
+import 'dotenv/config';
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import path from 'path';
 import fs from 'fs';
 import { PassThrough } from 'stream';
 import { fileURLToPath } from 'url';
-import dotenv from 'dotenv';
 import { getDb, queryOne } from './server/db.ts';
 import { clearLoginAttempts } from './server/middleware/auth.ts';
 import { flushNeonWrites, closeNeon, getWriteStats } from './server/neon.ts';
@@ -14,7 +14,13 @@ import { LocalDiskStorageAdapter } from './server/storage/local.ts';
 import { getStorageAdapter, isTelegramKey } from './server/storage/index.ts';
 import { repairPostFileKeys } from './server/storage/sync.ts';
 import { startTelegramDeletionWatcher, stopTelegramDeletionWatcher } from './server/storage/tg-deletion-sync.ts';
-import { isDeleteProtected, resolveServerPort, resolveServerHost } from './server/config.ts';
+import {
+  isDeleteProtected,
+  isMainEntrypoint,
+  resolveServerHost,
+  resolveServerPort,
+  shouldServeStaticDist,
+} from './server/config.ts';
 import { corsMiddleware, securityHeaders, setUntrustedContentHeaders } from './server/security/http.ts';
 import { MIME_BY_EXT, isAllowedMediaName } from './server/security/media.ts';
 import {
@@ -47,30 +53,74 @@ import { notificationsRouter } from './server/routes/notifications.ts';
 import { aiRouter } from './server/routes/ai.ts';
 import { logger, errMessage } from './server/logger.ts';
 
-dotenv.config();
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export async function createApp() {
-  await getDb();
-  // Prune old login attempts on boot. Must run AFTER the database is initialised
-  // (recent failures are kept so a restart cannot reset rate limits).
-  clearLoginAttempts();
-  void repairPostFileKeys().catch((e) => logger.warn('Storage key repair notice:', e));
+export interface CreateAppOptions {
+  /** When true, builds Express immediately so the HTTP port binds before Neon DB hydration finishes. */
+  deferDbInit?: boolean;
+  /** Optional shared DB readiness promise supplied by startServer(). */
+  dbReadyPromise?: Promise<unknown>;
+}
+
+export async function createApp(options: CreateAppOptions = {}) {
+  let dbReady = false;
+  let dbInitError: unknown = null;
+
+  const readyPromise: Promise<unknown> = options.dbReadyPromise
+    ? options.dbReadyPromise
+    : getDb().then((db) => {
+        // Prune old login attempts on boot. Must run AFTER the database is initialised
+        // (recent failures are kept so a restart cannot reset rate limits).
+        clearLoginAttempts();
+        void repairPostFileKeys().catch((e) => logger.warn('Storage key repair notice:', e));
+        return db;
+      });
+
+  readyPromise.then(
+    () => {
+      dbReady = true;
+    },
+    (err) => {
+      dbInitError = err;
+    }
+  );
+
+  if (!options.deferDbInit) {
+    await readyPromise;
+  }
 
   const app = express();
 
   app.disable('x-powered-by');
   if (process.env.TRUST_PROXY) {
     app.set('trust proxy', /^\d+$/.test(process.env.TRUST_PROXY) ? Number(process.env.TRUST_PROXY) : process.env.TRUST_PROXY);
-  } else if (process.env.NODE_ENV === 'production') {
+  } else if (process.env.NODE_ENV === 'production' || process.env.RENDER) {
     app.set('trust proxy', 1); // typical single reverse proxy (Render, Fly, Railway, ...)
   }
 
   // Security headers + strict CORS (same-origin or ALLOWED_ORIGINS / APP_URL only)
   app.use(securityHeaders);
   app.use(corsMiddleware);
+
+  // Health check responds immediately even while Neon DB hydration is still completing on cold boot
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok', ready: dbReady, timestamp: new Date().toISOString() });
+  });
+
+  // Ensure API and protected media routes wait for DB hydration before touching SQLite
+  app.use(['/api', '/uploads'], async (_req, res, next) => {
+    if (dbReady) return next();
+    if (dbInitError) {
+      return res.status(503).json({ error: 'Service is starting up. Please retry in a moment.' });
+    }
+    try {
+      await readyPromise;
+      return next();
+    } catch {
+      return res.status(503).json({ error: 'Database unavailable. Please retry in a moment.' });
+    }
+  });
 
   app.use(cookieParser());
 
@@ -623,24 +673,29 @@ export async function createApp() {
     });
   });
 
-  // Health check
-  app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', timestamp: new Date().toISOString() });
-  });
-
   return app;
 }
 
 async function startServer() {
-  const app = await createApp();
   const PORT = resolveServerPort();
   const HOST = resolveServerHost();
+
+  // Start database initialization in parallel with HTTP port binding so Render's port scanner
+  // sees an open port immediately instead of timing out during Neon cold starts / table hydration.
+  const dbInitPromise = getDb().then((db) => {
+    clearLoginAttempts();
+    void repairPostFileKeys().catch((e) => logger.warn('Storage key repair notice:', e));
+    startTelegramDeletionWatcher();
+    return db;
+  });
+
+  const app = await createApp({ deferDbInit: true, dbReadyPromise: dbInitPromise });
 
   const distDir = path.resolve(__dirname, 'dist');
   const distIndexHtml = path.join(distDir, 'index.html');
   const hasDist = fs.existsSync(distIndexHtml);
 
-  if (process.env.NODE_ENV === 'production') {
+  if (shouldServeStaticDist(hasDist)) {
     logger.info('Serving production static build from dist/');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
@@ -676,7 +731,14 @@ self.addEventListener('activate', (e) => {
 
   const server = app.listen(PORT, HOST, () => {
     logger.info(`Nest server listening on http://${HOST}:${PORT}`);
-    startTelegramDeletionWatcher();
+  });
+
+  // If database boot fails fatally (e.g. unreachable Neon in production), log clearly and exit cleanly
+  dbInitPromise.catch((err) => {
+    logger.error('Fatal database initialization error:', err);
+    const forceExit = setTimeout(() => process.exit(1), 2000);
+    forceExit.unref?.();
+    server.close(() => process.exit(1));
   });
 
   const gracefulShutdown = async () => {
@@ -697,8 +759,8 @@ self.addEventListener('activate', (e) => {
   process.once('SIGINT', gracefulShutdown);
 }
 
-// Only start when executed directly as main script
-const isMainModule = process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
+// Only start when executed directly as main script (symlink-safe)
+const isMainModule = isMainEntrypoint(import.meta.url, process.argv[1]);
 
 if (isMainModule && process.env.NODE_ENV !== 'test') {
   startServer().catch((err) => {

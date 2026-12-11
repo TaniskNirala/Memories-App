@@ -58,12 +58,29 @@ export const AuthScreen: React.FC<{ onResetComplete?: () => void }> = ({ onReset
   const [mode, setMode] = useState<'login' | 'register' | 'redeem_reset'>(
     initialResetToken ? 'redeem_reset' : 'login'
   );
+  const [needsSetup, setNeedsSetup] = useState(false);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [resetToken, setResetToken] = useState(initialResetToken);
   const [newPassword, setNewPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((cfg) => {
+        if (!cancelled && cfg?.needsSetup) {
+          setNeedsSetup(true);
+          if (!initialResetToken) setMode('register');
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [initialResetToken]);
 
   // Sync reset token if the URL hash/query changes while already on the auth screen
   useEffect(() => {
@@ -145,14 +162,18 @@ export const AuthScreen: React.FC<{ onResetComplete?: () => void }> = ({ onReset
     mode === 'login'
       ? 'Pick up where you left off'
       : mode === 'register'
-        ? 'Request your seat'
+        ? needsSetup
+          ? 'Create your admin account'
+          : 'Request your seat'
         : 'Set a new password';
 
   const blurb =
     mode === 'login'
       ? 'Your session stays on this device until you sign out.'
       : mode === 'register'
-        ? 'New accounts are reviewed by an admin before any memory is visible.'
+        ? needsSetup
+          ? 'Running locally on SQLite & disk storage — your first account becomes admin immediately, no database or env variables required.'
+          : 'New accounts are reviewed by an admin before any memory is visible.'
         : 'Paste the one-time reset link or token an admin shared with you.';
 
   return (
@@ -382,7 +403,13 @@ export const AuthScreen: React.FC<{ onResetComplete?: () => void }> = ({ onReset
                     </>
                   ) : (
                     <>
-                      {mode === 'login' ? 'Sign in' : mode === 'register' ? 'Request access' : 'Save password'}
+                      {mode === 'login'
+                        ? 'Sign in'
+                        : mode === 'register'
+                          ? needsSetup
+                            ? 'Create admin account'
+                            : 'Request access'
+                          : 'Save password'}
                       <ArrowRight className="h-4 w-4" />
                     </>
                   )}

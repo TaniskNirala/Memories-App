@@ -59,7 +59,9 @@ export function securityHeaders(req: Request, res: Response, next: NextFunction)
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
 
   const frameAncestors = parseList(process.env.FRAME_ANCESTORS);
-  if (frameAncestors.length === 0) {
+  const host = String(req.headers.host || '').split(':')[0].toLowerCase();
+  const isDevPreviewHost = !isProd() && (host.endsWith('.run.app') || host.endsWith('.googleusercontent.com'));
+  if (frameAncestors.length === 0 && !isDevPreviewHost) {
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   }
 

@@ -1,4 +1,5 @@
 import { apiFetch } from '../context/AuthContext.tsx';
+import { createUploadAbortError } from './uploadQueue.ts';
 
 export interface StorageCapabilitiesResponse {
   backend: 'telegram' | 's3' | 'local';
@@ -39,6 +40,7 @@ export async function fetchStorageCapabilities(): Promise<StorageCapabilitiesRes
  * - Phase 1 (0–35%): Browser -> Nest Server transfer via XMLHttpRequest upload progress
  * - Phase 2 (35–75%): Server-side format conversion (HEIC/TIFF/RAW/HEVC/MKV/AVI/AMR…) via live SSE `stage` events
  * - Phase 3 (75–100%): Storage write / Telegram MTProto / Bot API sync via SSE
+ * Supports live cancellation via `signal?: AbortSignal` (`xhr.abort()` + SSE cleanup).
  */
 export async function uploadFileWithProgress(
   formData: FormData,
@@ -46,9 +48,15 @@ export async function uploadFileWithProgress(
     onProgress?: (pct: number, phase: UploadProgressPhase, info?: UploadProgressInfo) => void;
     useTwoPhaseSse?: boolean;
     expectConversion?: boolean;
+    signal?: AbortSignal;
   } = {}
 ): Promise<any> {
-  const { onProgress, useTwoPhaseSse = true, expectConversion = false } = options;
+  const { onProgress, useTwoPhaseSse = true, expectConversion = false, signal } = options;
+
+  if (signal?.aborted) {
+    throw createUploadAbortError();
+  }
+
   const uploadId = useTwoPhaseSse
     ? `${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`
     : null;
@@ -72,12 +80,14 @@ export async function uploadFileWithProgress(
         let currentEvent = 'message';
 
         while (true) {
+          if (signal?.aborted) break;
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done || signal?.aborted) break;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
           for (const rawLine of lines) {
+            if (signal?.aborted) break;
             const line = rawLine.trim();
             if (!line) {
               currentEvent = 'message';
@@ -129,22 +139,56 @@ export async function uploadFileWithProgress(
           }
         }
       } catch {
-        // Stream aborted cleanly on completion
+        // Stream aborted cleanly on completion or cancellation
       }
     })();
   }
 
+  let onExternalAbort: (() => void) | null = null;
   try {
     const url = uploadId ? `/api/posts/upload-file?uploadId=${encodeURIComponent(uploadId)}` : '/api/posts/upload-file';
 
     const data = await new Promise<any>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(createUploadAbortError());
+        return;
+      }
+
       const xhr = new XMLHttpRequest();
+      let settled = false;
+
+      const finishResolve = (val: any) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+
+      onExternalAbort = () => {
+        sseAbort.abort();
+        try {
+          xhr.abort();
+        } catch {
+          // ignore if already finished
+        }
+        finishReject(createUploadAbortError());
+      };
+
+      if (signal) {
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+
       xhr.open('POST', url);
       xhr.withCredentials = true;
 
       if (onProgress) {
         const uploadWeight = useTwoPhaseSse ? 35 : 90;
         xhr.upload.onprogress = (e) => {
+          if (signal?.aborted) return;
           if (e.lengthComputable && e.total > 0) {
             const pct = Math.round((e.loaded / e.total) * uploadWeight);
             const clamped = Math.min(uploadWeight, pct);
@@ -157,6 +201,7 @@ export async function uploadFileWithProgress(
           }
         };
         xhr.upload.onload = () => {
+          if (signal?.aborted) return;
           if (expectConversion) {
             onProgress(36, 'converting', {
               pct: 36,
@@ -169,31 +214,45 @@ export async function uploadFileWithProgress(
       }
 
       xhr.onload = () => {
+        if (signal?.aborted) {
+          finishReject(createUploadAbortError());
+          return;
+        }
         if (xhr.status >= 200 && xhr.status < 300) {
           if (onProgress) {
             onProgress(100, 'cloud', { pct: 100, phase: 'cloud', stagePct: 100, label: 'Done' });
           }
           try {
-            resolve(JSON.parse(xhr.responseText));
+            finishResolve(JSON.parse(xhr.responseText));
           } catch {
-            reject(new Error('Invalid JSON response from upload server'));
+            finishReject(new Error('Invalid JSON response from upload server'));
           }
         } else {
           try {
             const errJson = JSON.parse(xhr.responseText);
-            reject(new Error(errJson.error || `Upload failed (${xhr.status})`));
+            finishReject(new Error(errJson.error || `Upload failed (${xhr.status})`));
           } catch {
-            reject(new Error(`Upload failed (${xhr.status})`));
+            finishReject(new Error(`Upload failed (${xhr.status})`));
           }
         }
       };
 
-      xhr.onerror = () => reject(new Error('Network error during file upload'));
+      xhr.onabort = () => finishReject(createUploadAbortError());
+      xhr.onerror = () => {
+        if (signal?.aborted) {
+          finishReject(createUploadAbortError());
+        } else {
+          finishReject(new Error('Network error during file upload'));
+        }
+      };
       xhr.send(formData);
     });
 
     return data;
   } finally {
+    if (signal && onExternalAbort) {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
     sseAbort.abort();
   }
 }

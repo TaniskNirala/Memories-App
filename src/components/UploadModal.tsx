@@ -7,12 +7,41 @@ import {
   willNeedServerConversion,
 } from '../utils/mediaCompat.ts';
 import React, { useState, useRef, useEffect } from 'react';
-import { X, Upload, CheckCircle2, AlertCircle, RefreshCw, Calendar, Users, Sparkles, Crop, Copy, Layers, Images, Play, Music } from 'lucide-react';
+import {
+  X,
+  Upload,
+  CheckCircle2,
+  AlertCircle,
+  RefreshCw,
+  RotateCw,
+  Square,
+  Calendar,
+  Users,
+  Sparkles,
+  Crop,
+  Copy,
+  Layers,
+  Images,
+  Play,
+  Music,
+} from 'lucide-react';
 import exifr from 'exifr';
 import { Group } from '../types/index.ts';
 import { apiFetch } from '../context/AuthContext.tsx';
 import { PhotoEditorModal, PhotoEditorResult } from './PhotoEditorModal.tsx';
 import { fetchStorageCapabilities, uploadFileWithProgress, StorageCapabilitiesResponse } from '../utils/uploadWithProgress.ts';
+import {
+  collectCompletedFiles,
+  getQueueStats,
+  inferMediaFileType,
+  isActiveUploadStatus,
+  isUploadAbortError,
+  markItemsCanceled,
+  prepareQueueForRun,
+  shouldAutoPublishAfterBatch,
+  type UploadedFileMeta,
+  type UploadItemStatus,
+} from '../utils/uploadQueue.ts';
 import { extractVideoThumbnail } from '../utils/videoThumbnail.ts';
 import { MB } from '../lib/format.ts';
 import { resizeImage, extractPhotoDate } from '../utils/imageProcessing.ts';
@@ -31,7 +60,7 @@ interface QueuedFile {
   id: string;
   file: File;
   previewUrl: string;
-  status: 'pending' | 'resizing' | 'uploading' | 'converting' | 'done' | 'error';
+  status: UploadItemStatus;
   progress: number;
   stageLabel?: string;
   needsConversion?: boolean;
@@ -40,6 +69,7 @@ interface QueuedFile {
   thumbBlob?: Blob;
   mainStorageKey?: string;
   thumbStorageKey?: string;
+  uploadedMeta?: UploadedFileMeta;
   error?: string;
   width?: number;
   height?: number;
@@ -95,10 +125,33 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragCounterRef = useRef(0);
+  const queueRef = useRef<QueuedFile[]>([]);
+  const controllersRef = useRef<Map<string, AbortController>>(new Map());
+  const batchCanceledRef = useRef(false);
+  const [isPublishing, setIsPublishing] = useState(false);
+
+  const setQueueSynced = (updater: QueuedFile[] | ((prev: QueuedFile[]) => QueuedFile[])) => {
+    const next = typeof updater === 'function' ? updater(queueRef.current) : updater;
+    queueRef.current = next;
+    setQueue(next);
+  };
+
+  const abortAllControllers = () => {
+    controllersRef.current.forEach((ctrl) => {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore already aborted controller
+      }
+    });
+    controllersRef.current.clear();
+  };
 
   const resetForm = () => {
+    batchCanceledRef.current = true;
+    abortAllControllers();
     // Revoke object URLs to avoid memory leaks
-    queue.forEach((item) => {
+    queueRef.current.forEach((item) => {
       if (item.previewUrl) {
         try {
           URL.revokeObjectURL(item.previewUrl);
@@ -107,7 +160,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         }
       }
     });
-    setQueue([]);
+    setQueueSynced([]);
     setCaption('');
     setTakenAt(new Date().toISOString().slice(0, 10));
     setMetadataSource(null);
@@ -116,6 +169,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     setUploadStructure('grouped');
     setGlobalError(null);
     setIsProcessing(false);
+    setIsPublishing(false);
     setIsDragOver(false);
     setEditingQueueItemId(null);
     setDetectedDuplicates([]);
@@ -132,7 +186,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
   const handleSkipDuplicates = () => {
     const duplicateFileNames = new Set(detectedDuplicates.map((d) => d.fileName));
-    setQueue((prev) => prev.filter((item) => !duplicateFileNames.has(item.file.name)));
+    setQueueSynced((prev) => prev.filter((item) => !duplicateFileNames.has(item.file.name)));
     setDetectedDuplicates([]);
   };
 
@@ -228,7 +282,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
   const handleSaveQueueEditedPhoto = (result: PhotoEditorResult) => {
     if (!editingQueueItemId) return;
-    setQueue((prev) =>
+    setQueueSynced((prev) =>
       prev.map((item) => {
         if (item.id === editingQueueItemId) {
           return {
@@ -278,14 +332,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       };
     });
 
-    setQueue((prev) => [...prev, ...newFiles]);
+    setQueueSynced((prev) => [...prev, ...newFiles]);
 
     // Extract real JPEG poster frames for videos and server JPEG previews for HEIC/TIFF/RAW images
     for (const qItem of newFiles) {
       if (qItem.file.type.startsWith('video/')) {
         extractVideoThumbnail(qItem.file).then((thumb) => {
           if (!thumb) return;
-          setQueue((prev) =>
+          setQueueSynced((prev) =>
             prev.map((item) =>
               item.id === qItem.id
                 ? {
@@ -302,7 +356,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         });
       } else if (qItem.previewPending) {
         fetchServerPreviewUrl(qItem.file).then((url) => {
-          setQueue((prev) =>
+          setQueueSynced((prev) =>
             prev.map((item) =>
               item.id === qItem.id
                 ? {
@@ -417,7 +471,46 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   };
 
   const removeQueueItem = (id: string) => {
-    setQueue((prev) => prev.filter((item) => item.id !== id));
+    const ctrl = controllersRef.current.get(id);
+    if (ctrl) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+      controllersRef.current.delete(id);
+    }
+    setQueueSynced((prev) => {
+      const targetItem = prev.find((item) => item.id === id);
+      if (targetItem?.previewUrl) {
+        try {
+          URL.revokeObjectURL(targetItem.previewUrl);
+        } catch {
+          // ignore already revoked blob URL
+        }
+      }
+      return prev.filter((item) => item.id !== id);
+    });
+  };
+
+  const cancelQueueItem = (id: string) => {
+    const ctrl = controllersRef.current.get(id);
+    if (ctrl) {
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+      controllersRef.current.delete(id);
+    }
+    setQueueSynced((prev) => markItemsCanceled(prev, id));
+  };
+
+  const cancelAllUploads = () => {
+    batchCanceledRef.current = true;
+    abortAllControllers();
+    setQueueSynced((prev) => markItemsCanceled(prev));
+    setGlobalError(null);
   };
 
   const toggleGroupSelection = (groupId: string) => {
@@ -426,145 +519,31 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     );
   };
 
-  // Upload runner: direct multipart streaming via /api/posts/upload-file
-  const startUpload = async () => {
-    if (queue.length === 0) {
-      setGlobalError('Please select at least one photo or file');
-      return;
+  const publishCompletedFiles = async (itemsSnapshot?: QueuedFile[]) => {
+    const sourceQueue = itemsSnapshot ?? queueRef.current;
+    const completedFiles = collectCompletedFiles(sourceQueue);
+    if (completedFiles.length === 0) {
+      setGlobalError('No uploaded photos are ready to publish yet.');
+      return false;
     }
 
-    setIsProcessing(true);
+    setIsPublishing(true);
     setGlobalError(null);
 
     try {
-      // 1. Process / resize all pending image files on client
-      const processedQueue = [...queue];
-
-      for (let i = 0; i < processedQueue.length; i++) {
-        const item = processedQueue[i];
-        if (item.status === 'pending') {
-          item.status = 'resizing';
-          setQueue([...processedQueue]);
-
-          try {
-            if (item.file.type.startsWith('image/')) {
-              const { mainBlob, thumbBlob, width, height } = await resizeImage(item.file);
-              item.mainBlob = mainBlob;
-              item.thumbBlob = thumbBlob;
-              item.width = width;
-              item.height = height;
-            } else if (item.file.type.startsWith('video/')) {
-              item.mainBlob = item.file;
-              if (!item.thumbBlob) {
-                const extracted = await extractVideoThumbnail(item.file);
-                if (extracted) {
-                  item.thumbBlob = extracted.thumbBlob;
-                  item.width = extracted.width;
-                  item.height = extracted.height;
-                }
-              }
-            } else {
-              item.mainBlob = item.file;
-              item.thumbBlob = undefined;
-            }
-          } catch (err) {
-            item.mainBlob = item.file;
-            if (!item.file.type.startsWith('image/')) {
-              item.thumbBlob = undefined;
-            }
-          }
-        }
-      }
-
-      // 2. Direct upload via FormData to /api/posts/upload-file (bypasses CORS PUT and raw stream issues)
-      const completedFiles: any[] = [];
-      const concurrency = 2;
-      let currentIndex = 0;
-
-      async function uploadWorker() {
-        while (currentIndex < processedQueue.length) {
-          const idx = currentIndex++;
-          const item = processedQueue[idx];
-          if (!item) continue;
-
-          item.status = 'uploading';
-          item.progress = 1;
-          setQueue([...processedQueue]);
-
-          try {
-            const payloadBlob = item.mainBlob || item.file;
-            if (storageCaps && storageCaps.maxFileSizeBytes > 0 && payloadBlob.size > storageCaps.maxFileSizeBytes) {
-              throw new Error(`Exceeds ${storageCaps.maxFileSizeLabel} limit`);
-            }
-
-            const formData = new FormData();
-            formData.append('file', payloadBlob, item.file.name);
-            if (item.thumbBlob && item.thumbBlob.type.startsWith('image/')) {
-              const baseName = item.file.name.replace(/\.[^.]+$/, '');
-              formData.append('thumb', item.thumbBlob, `thumb_${baseName}.jpg`);
-            }
-            formData.append('width', String(item.width || 1200));
-            formData.append('height', String(item.height || 800));
-
-            const data = await uploadFileWithProgress(formData, {
-              useTwoPhaseSse: true,
-              expectConversion: Boolean(item.needsConversion),
-              onProgress: (pct, phase, info) => {
-                item.progress = pct;
-                item.status = phase === 'converting' ? 'converting' : 'uploading';
-                item.stageLabel = info?.label;
-                setQueue([...processedQueue]);
-              },
-            });
-
-            item.mainStorageKey = data.storageKey;
-            item.thumbStorageKey = data.thumbKey;
-            item.status = 'done';
-            item.stageLabel = undefined;
-            item.progress = 100;
-            setQueue([...processedQueue]);
-
-            completedFiles.push({
-              storageKey: data.storageKey,
-              thumbKey: data.thumbKey,
-              fileType: data.fileType || 'photo',
-              mimeType: data.mimeType || item.file.type || 'image/jpeg',
-              fileSize: data.fileSize || item.file.size,
-              width: data.width || item.width || 1200,
-              height: data.height || item.height || 800,
-              position: idx,
-            });
-          } catch (err) {
-            console.error('File upload error for', item.file.name, err);
-            item.status = 'error';
-            item.error = errMessage(err) || 'Upload dropped';
-            setQueue([...processedQueue]);
-          }
-        }
-      }
-
-      const workers = Array.from({ length: Math.min(concurrency, processedQueue.length) }, () => uploadWorker());
-      await Promise.all(workers);
-
-      // Check if any succeeded
-      if (completedFiles.length === 0) {
-        const firstErr = processedQueue.find((q) => q.error)?.error;
-        throw new Error(firstErr || 'File upload failed. Check connection and retry.');
-      }
-
-      // Sort files by position
-      completedFiles.sort((a, b) => a.position - b.position);
-
-      // 3. Create post record(s) with placements
-      const defaultDate = (takenAt && !isNaN(new Date(takenAt).getTime())) ? new Date(takenAt).toISOString() : new Date().toISOString();
+      const defaultDate =
+        takenAt && !isNaN(new Date(takenAt).getTime())
+          ? new Date(takenAt).toISOString()
+          : new Date().toISOString();
 
       if (uploadStructure === 'separate' && completedFiles.length > 1) {
         for (let i = 0; i < completedFiles.length; i++) {
-          const fileItem = completedFiles[i];
-          const queueItem = processedQueue[i];
-          const fileDate = queueItem?.detectedDate && !isNaN(new Date(queueItem.detectedDate).getTime())
-            ? new Date(queueItem.detectedDate).toISOString()
-            : defaultDate;
+          const { itemIndex, itemId: _itemId, ...fileItem } = completedFiles[i];
+          const queueItem = sourceQueue[itemIndex];
+          const fileDate =
+            queueItem?.detectedDate && !isNaN(new Date(queueItem.detectedDate).getTime())
+              ? new Date(queueItem.detectedDate).toISOString()
+              : defaultDate;
           const fileCaption = caption ? `${caption} (${i + 1}/${completedFiles.length})` : '';
 
           const postPayload = {
@@ -588,13 +567,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           }
         }
       } else {
+        const cleanFiles = completedFiles.map(({ itemIndex: _idx, itemId: _id, ...rest }) => rest);
         const postPayload = {
           caption,
           takenAt: defaultDate,
           uploadedAt: new Date().toISOString(),
           dateBasis,
           groupIds: selectedGroupIds,
-          files: completedFiles,
+          files: cleanFiles,
         };
 
         const postRes = await apiFetch('/api/posts', {
@@ -612,9 +592,199 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       resetForm();
       onUploadSuccess();
       onClose();
+      return true;
+    } catch (err) {
+      setGlobalError(errMessage(err) || 'Failed to save memory. Your uploaded files are preserved — try publishing again.');
+      return false;
+    } finally {
+      setIsPublishing(false);
+    }
+  };
+
+  // Upload runner: preserves completed items, supports per-item & full abort, and retries only failed/canceled/pending items
+  const startUpload = async (options?: { onlyIds?: string[] }) => {
+    if (queueRef.current.length === 0) {
+      setGlobalError('Please select at least one photo or file');
+      return;
+    }
+    if (isProcessing) return;
+
+    const onlyIds = options?.onlyIds;
+    const { nextQueue, targetIds } = prepareQueueForRun(queueRef.current, {
+      onlyIds,
+      includePending: !onlyIds,
+    });
+
+    if (targetIds.size === 0) {
+      const stats = getQueueStats(queueRef.current);
+      if (stats.allDone) {
+        setIsProcessing(true);
+        try {
+          await publishCompletedFiles(queueRef.current);
+        } finally {
+          setIsProcessing(false);
+        }
+      }
+      return;
+    }
+
+    batchCanceledRef.current = false;
+    setQueueSynced(nextQueue);
+    setIsProcessing(true);
+    setGlobalError(null);
+
+    const updateItem = (id: string, patch: Partial<QueuedFile>) => {
+      setQueueSynced((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
+    };
+
+    try {
+      const idsToProcess = nextQueue.filter((it) => targetIds.has(it.id)).map((it) => it.id);
+
+      // 1. Process / resize only targeted items that haven't been prepared yet
+      for (const id of idsToProcess) {
+        if (batchCanceledRef.current) break;
+        const current = queueRef.current.find((q) => q.id === id);
+        if (!current || current.status !== 'pending') continue;
+        if (current.mainBlob) continue;
+
+        updateItem(id, { status: 'resizing', progress: 0, error: undefined });
+
+        try {
+          if (current.file.type.startsWith('image/')) {
+            const { mainBlob, thumbBlob, width, height } = await resizeImage(current.file);
+            if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
+              updateItem(id, { mainBlob, thumbBlob, width, height });
+            }
+          } else if (current.file.type.startsWith('video/')) {
+            let thumbBlob = current.thumbBlob;
+            let width = current.width;
+            let height = current.height;
+            if (!thumbBlob) {
+              const extracted = await extractVideoThumbnail(current.file);
+              if (extracted) {
+                thumbBlob = extracted.thumbBlob;
+                width = extracted.width;
+                height = extracted.height;
+              }
+            }
+            if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
+              updateItem(id, { mainBlob: current.file, thumbBlob, width, height });
+            }
+          } else {
+            updateItem(id, { mainBlob: current.file, thumbBlob: undefined });
+          }
+        } catch {
+          if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
+            updateItem(id, {
+              mainBlob: current.file,
+              thumbBlob: current.file.type.startsWith('image/') ? current.thumbBlob : undefined,
+            });
+          }
+        }
+      }
+
+      if (!batchCanceledRef.current) {
+        // 2. Direct upload via FormData to /api/posts/upload-file with per-item AbortController
+        const concurrency = 2;
+        let currentIndex = 0;
+
+        const uploadWorker = async () => {
+          while (currentIndex < idsToProcess.length) {
+            if (batchCanceledRef.current) break;
+            const id = idsToProcess[currentIndex++];
+            const item = queueRef.current.find((q) => q.id === id);
+            if (!item || item.status === 'done' || item.status === 'canceled') continue;
+
+            const controller = new AbortController();
+            controllersRef.current.set(id, controller);
+
+            updateItem(id, { status: 'uploading', progress: 1, error: undefined, stageLabel: 'Uploading file…' });
+
+            try {
+              const payloadBlob = item.mainBlob || item.file;
+              if (storageCaps && storageCaps.maxFileSizeBytes > 0 && payloadBlob.size > storageCaps.maxFileSizeBytes) {
+                throw new Error(`Exceeds ${storageCaps.maxFileSizeLabel} limit`);
+              }
+
+              const formData = new FormData();
+              formData.append('file', payloadBlob, item.file.name);
+              if (item.thumbBlob && item.thumbBlob.type.startsWith('image/')) {
+                const baseName = item.file.name.replace(/\.[^.]+$/, '');
+                formData.append('thumb', item.thumbBlob, `thumb_${baseName}.jpg`);
+              }
+              formData.append('width', String(item.width || 1200));
+              formData.append('height', String(item.height || 800));
+
+              const data = await uploadFileWithProgress(formData, {
+                useTwoPhaseSse: true,
+                expectConversion: Boolean(item.needsConversion),
+                signal: controller.signal,
+                onProgress: (pct, phase, info) => {
+                  if (controller.signal.aborted) return;
+                  updateItem(id, {
+                    progress: pct,
+                    status: phase === 'converting' ? 'converting' : 'uploading',
+                    stageLabel: info?.label,
+                  });
+                },
+              });
+
+              const uploadedMeta: UploadedFileMeta = {
+                storageKey: data.storageKey,
+                thumbKey: data.thumbKey,
+                fileType: inferMediaFileType(data.mimeType || item.file.type || 'image/jpeg', data.fileType),
+                mimeType: data.mimeType || item.file.type || 'image/jpeg',
+                fileSize: data.fileSize || item.file.size,
+                width: data.width || item.width || 1200,
+                height: data.height || item.height || 800,
+              };
+
+              updateItem(id, {
+                mainStorageKey: data.storageKey,
+                thumbStorageKey: data.thumbKey,
+                uploadedMeta,
+                status: 'done',
+                stageLabel: undefined,
+                error: undefined,
+                progress: 100,
+              });
+            } catch (err) {
+              if (isUploadAbortError(err) || controller.signal.aborted) {
+                updateItem(id, {
+                  status: 'canceled',
+                  progress: 0,
+                  stageLabel: undefined,
+                  error: 'Canceled',
+                });
+              } else {
+                console.error('File upload error for', item.file.name, err);
+                updateItem(id, {
+                  status: 'error',
+                  stageLabel: undefined,
+                  error: errMessage(err) || 'Upload failed',
+                });
+              }
+            } finally {
+              controllersRef.current.delete(id);
+            }
+          }
+        };
+
+        const workers = Array.from(
+          { length: Math.min(concurrency, Math.max(1, idsToProcess.length)) },
+          () => uploadWorker()
+        );
+        await Promise.all(workers);
+      }
+
+      // 3. Only auto-publish when NOT canceled and EVERY item in the queue succeeded
+      if (shouldAutoPublishAfterBatch(queueRef.current, batchCanceledRef.current)) {
+        await publishCompletedFiles(queueRef.current);
+      }
     } catch (err) {
       setGlobalError(errMessage(err) || 'Upload failed');
     } finally {
+      abortAllControllers();
       setIsProcessing(false);
     }
   };
@@ -786,20 +956,19 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
                 {/* Live conversion / upload progress banner */}
                 {isProcessing && (() => {
+                  const stats = getQueueStats(queue);
                   const convertingItem = queue.find((q) => q.status === 'converting');
                   const activeItem = convertingItem || queue.find((q) => q.status === 'uploading' || q.status === 'resizing');
-                  const totalPct = Math.round(
-                    queue.reduce((acc, q) => acc + (q.status === 'done' ? 100 : q.progress || 0), 0) /
-                      Math.max(1, queue.length)
-                  );
-                  const doneCount = queue.filter((q) => q.status === 'done').length;
-                  const bannerLabel = convertingItem
-                    ? convertingItem.stageLabel || `Converting ${convertingItem.file.name} for web…`
-                    : activeItem?.stageLabel || `Uploading ${Math.min(doneCount + 1, queue.length)} of ${queue.length}…`;
-                  const isConv = Boolean(convertingItem);
+                  const totalPct = stats.overallProgress;
+                  const bannerLabel = isPublishing
+                    ? 'Saving memory to timeline…'
+                    : convertingItem
+                      ? convertingItem.stageLabel || `Converting ${convertingItem.file.name} for web…`
+                      : activeItem?.stageLabel || `Uploading ${Math.min(stats.done + 1, queue.length)} of ${queue.length}…`;
+                  const isConv = Boolean(convertingItem) && !isPublishing;
                   return (
                     <div
-                      className={`p-3 rounded-xl border space-y-1.5 transition-colors ${
+                      className={`p-3 rounded-xl border space-y-2 transition-colors ${
                         isConv
                           ? 'bg-amber-500/10 border-amber-500/35 text-[var(--text-primary)]'
                           : 'bg-[var(--bg-surface)] border-[var(--border-color)] text-[var(--text-primary)]'
@@ -812,7 +981,20 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                           />
                           <span className="truncate">{bannerLabel}</span>
                         </span>
-                        <span className="font-mono text-[11px] font-bold shrink-0">{Math.max(2, totalPct)}%</span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-mono text-[11px] font-bold">{Math.max(2, totalPct)}%</span>
+                          {!isPublishing && (
+                            <button
+                              type="button"
+                              onClick={cancelAllUploads}
+                              aria-label="Stop all uploads"
+                              className="px-2 py-0.5 rounded-lg text-[10.5px] font-semibold bg-rose-500/15 hover:bg-rose-500/25 text-rose-500 border border-rose-500/30 transition flex items-center gap-1 cursor-pointer"
+                            >
+                              <Square className="w-2.5 h-2.5 fill-current" />
+                              <span>Stop</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <div className="w-full h-2 rounded-full bg-[var(--bg-surface-elevated)] overflow-hidden">
                         <div
@@ -828,12 +1010,78 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   );
                 })()}
 
+                {/* Recovery banner when items failed or were canceled while completed photos are preserved */}
+                {!isProcessing && (() => {
+                  const stats = getQueueStats(queue);
+                  if (stats.retryable === 0 && !(stats.done > 0 && !stats.allDone)) return null;
+                  const retryIds = queue.filter((q) => q.status === 'error' || q.status === 'canceled').map((q) => q.id);
+                  const summaryParts: string[] = [];
+                  if (stats.done > 0) summaryParts.push(`${stats.done} saved`);
+                  if (stats.failed > 0) summaryParts.push(`${stats.failed} failed`);
+                  if (stats.canceled > 0) summaryParts.push(`${stats.canceled} canceled`);
+                  if (stats.pending > 0) summaryParts.push(`${stats.pending} pending`);
+                  return (
+                    <div
+                      data-testid="upload-recovery-banner"
+                      className="p-3 rounded-xl border bg-amber-500/10 border-amber-500/30 flex flex-col gap-2 text-xs"
+                    >
+                      <div className="flex items-start gap-2 text-[var(--text-primary)]">
+                        <AlertCircle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                        <div className="min-w-0 flex-1">
+                          <p className="font-semibold leading-snug">{summaryParts.join(' · ')}</p>
+                          <p className="text-[11px] text-[var(--text-muted)] leading-snug">
+                            {stats.done > 0
+                              ? 'Completed photos are safely kept and will not be re-uploaded.'
+                              : 'Retry the unfinished files or remove any you want to skip.'}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {retryIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => startUpload({ onlyIds: retryIds })}
+                            className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-neutral-950 font-semibold text-[11px] transition flex items-center gap-1.5 cursor-pointer shadow-xs"
+                          >
+                            <RotateCw className="w-3 h-3" />
+                            <span>
+                              {stats.failed > 0
+                                ? `Retry Failed (${retryIds.length})`
+                                : `Retry Canceled (${retryIds.length})`}
+                            </span>
+                          </button>
+                        )}
+                        {stats.done > 0 && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setIsProcessing(true);
+                              try {
+                                await publishCompletedFiles(queueRef.current);
+                              } finally {
+                                setIsProcessing(false);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-[var(--bg-card)] hover:bg-[var(--bg-surface-elevated)] border border-[var(--border-color)] text-[var(--text-primary)] font-semibold text-[11px] transition flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-3 h-3 text-emerald-500" />
+                            <span>Publish {stats.done} Ready</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
                   {queue.map((item) => {
                     const extLabel = extOf(item.file.name).toUpperCase() || 'MEDIA';
+                    const itemActive = isActiveUploadStatus(item.status);
                     return (
                     <div
                       key={item.id}
+                      data-testid="upload-queue-item"
+                      data-status={item.status}
                       className="relative aspect-square rounded-xl overflow-hidden bg-neutral-900 border border-[var(--border-color)] group"
                     >
                       {item.file.type.startsWith('audio/') ? (
@@ -852,7 +1100,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                       ) : item.hasImagePreview && item.previewUrl ? (
                         <img
                           src={item.previewUrl}
-                          alt="Preview"
+                          alt={item.file.name}
                           className="w-full h-full object-cover"
                         />
                       ) : (
@@ -897,14 +1145,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                         </div>
                       )}
 
-                      {/* Status Badges */}
+                      {/* Status Overlays */}
                       {item.status === 'resizing' && (
-                        <div className="absolute inset-0 bg-black/60 flex items-center justify-center text-white text-[10px]">
+                        <div className="absolute inset-0 bg-black/65 flex items-center justify-center text-white text-[10px] z-10">
                           <span className="animate-pulse">Preparing…</span>
                         </div>
                       )}
                       {item.status === 'converting' && (
-                        <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-white gap-1 px-2 text-center">
+                        <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-white gap-1 px-2 text-center z-10">
                           <RefreshCw className="w-4 h-4 animate-spin text-amber-400" />
                           <span className="text-[9.5px] font-semibold text-amber-300 leading-tight">
                             Converting…
@@ -921,7 +1169,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                         </div>
                       )}
                       {item.status === 'uploading' && (
-                        <div className="absolute inset-0 bg-black/70 flex flex-col items-center justify-center text-white gap-1 px-2">
+                        <div className="absolute inset-0 bg-black/75 flex flex-col items-center justify-center text-white gap-1 px-2 z-10">
                           <RefreshCw className="w-4 h-4 animate-spin text-sky-400" />
                           <span className="text-[9px] font-medium text-white/80">Uploading…</span>
                           <span className="text-[10px] font-mono font-bold text-sky-300">
@@ -936,24 +1184,76 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                         </div>
                       )}
                       {item.status === 'done' && (
-                        <div className="absolute inset-0 bg-black/50 flex items-center justify-center text-emerald-400">
-                          <CheckCircle2 className="w-5 h-5" />
+                        <div className="absolute inset-0 bg-black/45 flex flex-col items-center justify-center gap-0.5 text-emerald-400 z-10">
+                          <CheckCircle2 className="w-5 h-5 drop-shadow" />
+                          <span className="text-[9px] font-bold uppercase tracking-wider text-emerald-200">
+                            Saved
+                          </span>
                         </div>
                       )}
                       {item.status === 'error' && (
-                        <div className="absolute inset-0 bg-black/70 flex flex-col items-center justify-center text-rose-400 p-1 text-center">
-                          <AlertCircle className="w-5 h-5 mb-0.5" />
-                          <span className="text-[9px] line-clamp-1">{item.error || 'Failed'}</span>
+                        <div
+                          className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-rose-300 p-1.5 text-center gap-1 z-10"
+                          title={item.error || 'Upload failed'}
+                        >
+                          <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                          <span className="text-[9px] leading-tight line-clamp-2 text-rose-200">
+                            {item.error || 'Failed'}
+                          </span>
+                          {!isProcessing && (
+                            <button
+                              type="button"
+                              onClick={() => startUpload({ onlyIds: [item.id] })}
+                              aria-label={`Retry ${item.file.name}`}
+                              className="mt-0.5 px-2 py-0.5 rounded-md bg-rose-500 hover:bg-rose-400 text-white text-[9.5px] font-bold flex items-center gap-1 transition cursor-pointer shadow-xs"
+                            >
+                              <RotateCw className="w-2.5 h-2.5" />
+                              <span>Retry</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {item.status === 'canceled' && (
+                        <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center text-amber-300 p-1.5 text-center gap-1 z-10">
+                          <span className="text-[9.5px] font-bold uppercase tracking-wider text-amber-200">
+                            Canceled
+                          </span>
+                          {!isProcessing && (
+                            <button
+                              type="button"
+                              onClick={() => startUpload({ onlyIds: [item.id] })}
+                              aria-label={`Retry ${item.file.name}`}
+                              className="mt-0.5 px-2 py-0.5 rounded-md bg-amber-500 hover:bg-amber-400 text-neutral-950 text-[9.5px] font-bold flex items-center gap-1 transition cursor-pointer shadow-xs"
+                            >
+                              <RotateCw className="w-2.5 h-2.5" />
+                              <span>Retry</span>
+                            </button>
+                          )}
                         </div>
                       )}
 
-                      {!isProcessing && item.status !== 'done' && (
-                        <div className="absolute top-1 right-1 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition z-10">
-                          {item.file.type.startsWith('image/') && item.hasImagePreview && item.previewUrl && (
+                      {/* Per-item cancel button while actively uploading/converting/resizing */}
+                      {itemActive && (
+                        <button
+                          type="button"
+                          onClick={() => cancelQueueItem(item.id)}
+                          aria-label={`Cancel upload for ${item.file.name}`}
+                          title="Cancel this upload"
+                          className="absolute top-1 right-1 w-6 h-6 sm:w-5 sm:h-5 bg-black/85 hover:bg-rose-500 rounded-full flex items-center justify-center text-white transition shadow-xs z-20 cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+
+                      {/* Edit & Remove controls when idle */}
+                      {!isProcessing && (
+                        <div className="absolute top-1 right-1 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition z-20">
+                          {item.status !== 'done' && item.file.type.startsWith('image/') && item.hasImagePreview && item.previewUrl && (
                             <button
                               type="button"
                               onClick={() => setEditingQueueItemId(item.id)}
-                              className="w-6 h-6 sm:w-5 sm:h-5 bg-black/75 hover:bg-amber-500 hover:text-neutral-950 rounded-full flex items-center justify-center text-white transition shadow-xs"
+                              aria-label={`Crop and rotate ${item.file.name}`}
+                              className="w-6 h-6 sm:w-5 sm:h-5 bg-black/75 hover:bg-amber-500 hover:text-neutral-950 rounded-full flex items-center justify-center text-white transition shadow-xs cursor-pointer"
                               title="Crop & Rotate photo"
                             >
                               <Crop className="w-3 h-3" />
@@ -962,7 +1262,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                           <button
                             type="button"
                             onClick={() => removeQueueItem(item.id)}
-                            className="w-6 h-6 sm:w-5 sm:h-5 bg-black/75 hover:bg-rose-500 rounded-full flex items-center justify-center text-white transition shadow-xs"
+                            aria-label={`Remove ${item.file.name}`}
+                            className="w-6 h-6 sm:w-5 sm:h-5 bg-black/75 hover:bg-rose-500 rounded-full flex items-center justify-center text-white transition shadow-xs cursor-pointer"
                             title="Remove file"
                           >
                             <X className="w-3 h-3" />
@@ -1215,32 +1516,68 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3.5 border-t border-[var(--border-color)] flex items-center justify-between bg-[var(--bg-card)]">
-          <button
-            type="button"
-            onClick={handleClose}
-            disabled={isProcessing}
-            className="px-4 py-2 text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--text-primary)] transition"
-          >
-            Cancel
-          </button>
+        {(() => {
+          const stats = getQueueStats(queue);
+          const primaryLabel = isProcessing
+            ? isPublishing
+              ? 'Publishing…'
+              : queue.some((q) => q.status === 'converting')
+                ? 'Converting…'
+                : 'Uploading…'
+            : stats.allDone
+              ? `Publish ${stats.done} Ready`
+              : stats.retryable > 0 && stats.pending === 0
+                ? stats.failed > 0
+                  ? `Retry Failed (${stats.retryable})`
+                  : `Retry Canceled (${stats.retryable})`
+                : stats.retryable > 0 && stats.pending > 0
+                  ? `Upload & Retry (${stats.retryable + stats.pending})`
+                  : 'Share Memory';
+          return (
+            <div className="px-5 py-3.5 border-t border-[var(--border-color)] flex items-center justify-between gap-3 bg-[var(--bg-card)]">
+              {isProcessing && !isPublishing ? (
+                <button
+                  type="button"
+                  onClick={cancelAllUploads}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold text-rose-500 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  <span>Stop Upload</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleClose}
+                  disabled={isProcessing}
+                  className="px-4 py-2 text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--text-primary)] transition disabled:opacity-40 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
 
-          <button
-            type="button"
-            onClick={startUpload}
-            disabled={isProcessing || queue.length === 0}
-            className="px-6 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-rose-500 hover:opacity-95 text-white font-semibold text-xs transition flex items-center gap-2 playful-btn shadow-md disabled:opacity-40"
-          >
-            {isProcessing ? (
-              <>
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                <span>{queue.some((q) => q.status === 'converting') ? 'Converting…' : 'Uploading…'}</span>
-              </>
-            ) : (
-              <span>Share Memory</span>
-            )}
-          </button>
-        </div>
+              <button
+                type="button"
+                onClick={() => startUpload()}
+                disabled={isProcessing || queue.length === 0}
+                className="px-6 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-rose-500 hover:opacity-95 text-white font-semibold text-xs transition flex items-center gap-2 playful-btn shadow-md disabled:opacity-40 cursor-pointer"
+              >
+                {isProcessing ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>{primaryLabel}</span>
+                  </>
+                ) : stats.retryable > 0 ? (
+                  <>
+                    <RotateCw className="w-3.5 h-3.5" />
+                    <span>{primaryLabel}</span>
+                  </>
+                ) : (
+                  <span>{primaryLabel}</span>
+                )}
+              </button>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Photo Editor for Queued Photo */}

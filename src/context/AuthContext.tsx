@@ -62,7 +62,7 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit, ret
   try {
     const res = await fetch(input, {
       ...init,
-      credentials: 'same-origin',
+      credentials: 'include',
     });
     return res;
   } catch (err) {
@@ -103,6 +103,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password }),
       });
@@ -132,6 +133,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password, displayName }),
       });

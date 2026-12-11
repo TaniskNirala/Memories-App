@@ -615,9 +615,11 @@ export async function createApp() {
 
   // App configuration & environment capability flags
   app.get('/api/config', (_req, res) => {
+    const userCount = queryOne<{ count: number }>('SELECT COUNT(*) as count FROM users')?.count || 0;
     res.json({
       isDeleteProtected: isDeleteProtected(),
       isRender: Boolean(process.env.RENDER),
+      needsSetup: userCount === 0,
     });
   });
 

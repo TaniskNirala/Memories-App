@@ -6,25 +6,89 @@ import { hashToken } from './tokens.ts';
 export const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days, renewed while the user is active
 export const SESSION_RENEW_BELOW_MS = 7 * 24 * 60 * 60 * 1000;
 
-function sameSite(): 'lax' | 'strict' | 'none' {
-  const v = String(process.env.COOKIE_SAMESITE || 'lax').toLowerCase();
-  return v === 'strict' || v === 'none' ? v : 'lax';
+export interface CookiePolicy {
+  sameSite: 'lax' | 'strict' | 'none';
+  secure: boolean;
+  partitioned: boolean;
+}
+
+export function resolveCookieOptions(
+  req?: { secure?: boolean; headers?: Record<string, string | string[] | undefined> },
+  env: NodeJS.ProcessEnv = process.env
+): CookiePolicy {
+  const explicit = String(env.COOKIE_SAMESITE || '').trim().toLowerCase();
+  const hdrs = req?.headers || {};
+  const rawHost = String(hdrs['x-forwarded-host'] || hdrs.host || '').split(',')[0].trim();
+  const host = rawHost.split(':')[0].toLowerCase();
+  const origin = String(hdrs.origin || '').toLowerCase();
+  const referer = String(hdrs.referer || '').toLowerCase();
+  const fwdProto = String(hdrs['x-forwarded-proto'] || '').toLowerCase();
+  const isCloudPreviewHost =
+    host.endsWith('.run.app') ||
+    host.endsWith('.googleusercontent.com');
+  const isHttps =
+    Boolean(req?.secure) ||
+    fwdProto.split(',')[0].trim() === 'https' ||
+    origin.startsWith('https://') ||
+    referer.startsWith('https://') ||
+    isCloudPreviewHost;
+
+  const secFetchDest = String(hdrs['sec-fetch-dest'] || '').toLowerCase();
+  const secFetchSite = String(hdrs['sec-fetch-site'] || '').toLowerCase();
+  const isEmbeddedHttps =
+    isHttps &&
+    (isCloudPreviewHost ||
+      secFetchDest === 'iframe' ||
+      secFetchSite === 'cross-site');
+
+  // Inside non-production cross-site HTTPS preview iframes (such as AI Studio's *.run.app),
+  // browsers silently drop SameSite=Lax cookies even if COOKIE_SAMESITE=lax was inherited
+  // from a template env. Always use SameSite=None; Secure; Partitioned (CHIPS) for the preview
+  // host so sign-in and uploads work reliably without manual env edits.
+  if (env.NODE_ENV !== 'production' && isEmbeddedHttps && explicit !== 'strict') {
+    return { sameSite: 'none', secure: true, partitioned: true };
+  }
+
+  if (explicit === 'strict' || explicit === 'none' || explicit === 'lax') {
+    const secure = explicit === 'none' || env.NODE_ENV === 'production' || isHttps;
+    return {
+      sameSite: explicit,
+      secure,
+      partitioned: explicit === 'none' && secure,
+    };
+  }
+
+  if (isEmbeddedHttps) {
+    return { sameSite: 'none', secure: true, partitioned: true };
+  }
+
+  return {
+    sameSite: 'lax',
+    secure: env.NODE_ENV === 'production' || Boolean(req?.secure),
+    partitioned: false,
+  };
 }
 
 export function setSessionCookie(req: Request, res: Response, token: string, expires: Date) {
-  const ss = sameSite();
+  const { sameSite, secure, partitioned } = resolveCookieOptions(req);
   res.cookie('kinfolk_session', token, {
     httpOnly: true,
-    // SameSite=None requires Secure; otherwise only force Secure in production / over https
-    secure: ss === 'none' || process.env.NODE_ENV === 'production' || req.secure,
-    sameSite: ss,
+    secure,
+    sameSite,
+    ...(partitioned ? { partitioned: true } : {}),
     expires,
     path: '/',
-  });
+  } as any);
 }
 
 export function clearSessionCookie(res: Response) {
-  res.clearCookie('kinfolk_session', { path: '/' });
+  const { sameSite, secure, partitioned } = resolveCookieOptions(res.req);
+  res.clearCookie('kinfolk_session', {
+    path: '/',
+    sameSite,
+    secure,
+    ...(partitioned ? { partitioned: true } : {}),
+  } as any);
 }
 
 /** Creates a session row (token stored hashed) and sets the httpOnly cookie. */

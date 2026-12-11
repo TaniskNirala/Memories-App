@@ -380,12 +380,15 @@ adminRouter.delete('/users/:id', async (req: AuthenticatedRequest, res) => {
   const userPosts = queryAll<Row>('SELECT id FROM posts WHERE owner_id = ?', [targetId]);
   const storage = getStorageAdapter();
   for (const p of userPosts) {
-    const files = queryAll<Row>('SELECT storage_key, thumb_key FROM post_files WHERE post_id = ?', [p.id]);
+    const files = queryAll<Row>('SELECT storage_key, thumb_key, live_video_key FROM post_files WHERE post_id = ?', [p.id]);
     for (const f of files) {
       try {
         await storage.deleteObject(f.storage_key);
         if (f.thumb_key && f.thumb_key !== f.storage_key) {
           await storage.deleteObject(f.thumb_key);
+        }
+        if (f.live_video_key) {
+          await storage.deleteObject(f.live_video_key);
         }
       } catch (err) {
         logger.warn('Could not delete a storage object (it may remain as an orphan):', err);

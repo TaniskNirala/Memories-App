@@ -2,8 +2,10 @@ import React from 'react';
 import { FeedItem, SinglePostFeedItem } from '../../types/index.ts';
 import { Sparkles, Images, Play, Maximize2, Grid, Music } from 'lucide-react';
 import { isVideoMedia, isAudioMedia, getVideoPosterUrl } from '../../utils/videoThumbnail.ts';
+import { isLivePhotoMedia } from '../../utils/livePhoto.ts';
 import { withCompatParam, triggerVideoCompatFallback } from '../../utils/mediaCompat.ts';
 import { TgDeletedBadge } from '../TgDeletedBadge.tsx';
+import { LivePhotoBadge, LivePhotoPlayer } from '../LivePhotoPlayer.tsx';
 
 export interface PostCollageProps {
   item: SinglePostFeedItem;
@@ -135,6 +137,7 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
           onError={(e) => handleImageError(e, f.thumbKey, f.storageKey)}
           className={imgClassName}
         />
+        {isLivePhotoMedia(f) && <LivePhotoBadge className="absolute top-2 left-2 z-10" />}
         {f.tgDeleted && <TgDeletedBadge compact />}
       </>
     );
@@ -213,6 +216,24 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
             <span>Expand</span>
           </button>
           {f.tgDeleted && <TgDeletedBadge position="top-left" />}
+        </div>
+      );
+    }
+
+    if (isLivePhotoMedia(f) && f.liveVideoUrl) {
+      return (
+        <div className="relative w-full aspect-16/9 sm:aspect-2/1 rounded-xl overflow-hidden cursor-pointer bg-neutral-900 border border-[var(--border-color)] mb-3 group/media">
+          <LivePhotoPlayer
+            stillSrc={f.thumbUrl || f.viewUrl}
+            liveVideoSrc={f.liveVideoUrl}
+            alt={item.caption || 'Live Photo memory'}
+            mode="cover"
+            loading={imgLoading}
+            fetchPriority={priority ? 'high' : 'auto'}
+            onImageError={(e) => handleImageError(e, f.thumbKey, f.storageKey)}
+            onSurfaceClick={() => onOpenViewer(item, 0, 'expanded')}
+          />
+          {f.tgDeleted && <TgDeletedBadge />}
         </div>
       );
     }

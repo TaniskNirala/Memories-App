@@ -1,5 +1,6 @@
 import { safeExtension, isAllowedUploadMime, isAllowedMediaName, isAllowedImageUploadMime, mimeFromName } from '../security/media.ts';
 import { makeWebCompatible, generateServerThumbnail, type UploadedFile } from '../media/transcode.ts';
+import { extractMotionPhotoFromFile } from '../media/livePhoto.ts';
 import { convertImageToJpeg } from '../media/heic.ts';
 import express, { Router, Response } from 'express';
 import crypto from 'crypto';
@@ -97,6 +98,25 @@ async function finalizeUploadedMediaFile(params: {
   const { userId, mainFile, thumbFile, widthHint, heightHint, onConvertingProgress, onCloudProgress } = params;
   const caps = getStorageCapabilities();
 
+  // Detect & extract embedded Android/Samsung Motion Photo video before image transcoding
+  let extractedLiveVideoFile: UploadedFile | undefined;
+  try {
+    const extracted = await extractMotionPhotoFromFile(mainFile, path.dirname(mainFile.path));
+    if (extracted) {
+      extractedLiveVideoFile = extracted.videoFile;
+      onConvertingProgress?.(20, 'Extracting Live Photo motion clip…');
+      await makeWebCompatible(extractedLiveVideoFile, {
+        onProgress: (pct) => onConvertingProgress?.(Math.min(75, Math.round(20 + pct * 0.55)), 'Optimizing Live Photo motion clip…'),
+      });
+    }
+  } catch (liveErr) {
+    logger.warn('Live Photo motion extraction skipped:', errMessage(liveErr));
+    if (extractedLiveVideoFile?.path) {
+      fs.unlink(extractedLiveVideoFile.path, () => {});
+      extractedLiveVideoFile = undefined;
+    }
+  }
+
   const compatInfo = await makeWebCompatible(mainFile, {
     onProgress: onConvertingProgress,
   });
@@ -125,6 +145,9 @@ async function finalizeUploadedMediaFile(params: {
 
   let mainStorageKey = `posts/${userId}/${mainFile.filename}`;
   let thumbStorageKey = activeThumbFile ? `posts/${userId}/${activeThumbFile.filename}` : mainStorageKey;
+  let liveVideoStorageKey: string | undefined = extractedLiveVideoFile
+    ? `posts/${userId}/${extractedLiveVideoFile.filename}`
+    : undefined;
 
   // Compute SHA-256 checksum via stream (safe for multi-GB videos)
   const checksum = await computeFileSha256(mainFile.path);
@@ -166,14 +189,32 @@ async function finalizeUploadedMediaFile(params: {
         thumbStorageKey = mainStorageKey;
       }
 
+      if (extractedLiveVideoFile && liveVideoStorageKey) {
+        const isLargeLive = extractedLiveVideoFile.size > 15 * MB;
+        const liveBuf =
+          isLargeLive && caps.backend === 'telegram' ? Buffer.alloc(0) : fs.readFileSync(extractedLiveVideoFile.path);
+        const returnedLiveKey = await storage.putObject(liveVideoStorageKey, liveBuf, extractedLiveVideoFile.mimetype, {
+          filePath: extractedLiveVideoFile.path,
+          fileName: extractedLiveVideoFile.originalname || extractedLiveVideoFile.filename,
+          fileSize: extractedLiveVideoFile.size,
+        });
+        if (typeof returnedLiveKey === 'string' && returnedLiveKey.length > 0) {
+          liveVideoStorageKey = returnedLiveKey;
+        }
+      }
+
       if (isTelegramKey(mainStorageKey)) {
         fs.unlink(mainFile.path, () => {});
         if (activeThumbFile) fs.unlink(activeThumbFile.path, () => {});
+        if (extractedLiveVideoFile && liveVideoStorageKey && isTelegramKey(liveVideoStorageKey)) {
+          fs.unlink(extractedLiveVideoFile.path, () => {});
+        }
       }
     } catch (cloudErr) {
       if (caps.backend === 'telegram') {
         fs.unlink(mainFile.path, () => {});
         if (activeThumbFile) fs.unlink(activeThumbFile.path, () => {});
+        if (extractedLiveVideoFile) fs.unlink(extractedLiveVideoFile.path, () => {});
         throw new Error(errMessage(cloudErr) || 'Failed to upload file to Telegram storage');
       }
       logger.error('⚠️ Cloud storage sync warning (file safely saved on disk):', errMessage(cloudErr));
@@ -193,14 +234,26 @@ async function finalizeUploadedMediaFile(params: {
     success: true,
     storageKey: mainStorageKey,
     thumbKey: thumbStorageKey,
+    ...(liveVideoStorageKey ? { liveVideoKey: liveVideoStorageKey } : {}),
     fileType,
     mimeType: mainFile.mimetype,
     fileSize: mainFile.size,
     width,
     height,
     checksum,
-    converted: compatInfo.converted,
+    converted: compatInfo.converted || Boolean(liveVideoStorageKey),
   };
+}
+
+/** Validates that a client-supplied optional liveVideoKey is safely owned by the uploader (or an admin). */
+function sanitizeLiveVideoKey(raw: unknown, userId: string, isAdmin: boolean): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512 || trimmed.includes('..') || trimmed.includes('\\')) return null;
+  if (isAdmin) return trimmed;
+  if (trimmed.startsWith(`posts/${userId}/`)) return trimmed;
+  if (/^tgmsg:\d+\/[^/]+$/.test(trimmed)) return trimmed;
+  return null;
 }
 
 const previewUpload = multer({
@@ -685,12 +738,14 @@ postsRouter.post('/', async (req: AuthenticatedRequest, res) => {
   );
 
   // Insert files
+  const isAdmin = req.user!.role === 'admin';
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
     const fileId = crypto.randomUUID();
+    const liveVideoKey = sanitizeLiveVideoKey(f.liveVideoKey, userId, isAdmin);
     run(
-      `INSERT INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type, width, height, checksum)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type, width, height, checksum, live_video_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         fileId,
         postId,
@@ -703,6 +758,7 @@ postsRouter.post('/', async (req: AuthenticatedRequest, res) => {
         f.width || null,
         f.height || null,
         f.checksum || null,
+        liveVideoKey,
       ]
     );
   }
@@ -777,6 +833,8 @@ postsRouter.get('/:id', async (req: AuthenticatedRequest, res) => {
       height: f.height,
       viewUrl: await storage.getSignedViewUrl(f.storage_key),
       thumbUrl: await storage.getSignedViewUrl(f.thumb_key),
+      liveVideoKey: f.live_video_key || undefined,
+      liveVideoUrl: f.live_video_key ? await storage.getSignedViewUrl(f.live_video_key) : undefined,
       tgDeleted: Boolean(f.tg_deleted_at),
       tgDeletedAt: f.tg_deleted_at || null,
     }))
@@ -926,6 +984,9 @@ postsRouter.delete('/:id', async (req: AuthenticatedRequest, res) => {
         await storage.deleteObject(f.storage_key);
         if (f.thumb_key && f.thumb_key !== f.storage_key) {
           await storage.deleteObject(f.thumb_key);
+        }
+        if (f.live_video_key) {
+          await storage.deleteObject(f.live_video_key);
         }
       } catch (err) {
         logger.warn('Could not delete a storage object (it may remain as an orphan):', err);
@@ -1088,9 +1149,10 @@ postsRouter.post('/:id/files', async (req: AuthenticatedRequest, res) => {
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
       const fileId = crypto.randomUUID();
+      const liveVideoKey = sanitizeLiveVideoKey(f.liveVideoKey, userId, isAdmin);
       run(
-        `INSERT INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type, width, height)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type, width, height, live_video_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           fileId,
           postId,
@@ -1102,6 +1164,7 @@ postsRouter.post('/:id/files', async (req: AuthenticatedRequest, res) => {
           f.mimeType || 'image/jpeg',
           f.width || null,
           f.height || null,
+          liveVideoKey,
         ]
       );
     }
@@ -1121,6 +1184,8 @@ postsRouter.post('/:id/files', async (req: AuthenticatedRequest, res) => {
         height: f.height,
         viewUrl: await storage.getSignedViewUrl(f.storage_key, 86400),
         thumbUrl: await storage.getSignedViewUrl(f.thumb_key || f.storage_key, 86400),
+        liveVideoKey: f.live_video_key || undefined,
+        liveVideoUrl: f.live_video_key ? await storage.getSignedViewUrl(f.live_video_key, 86400) : undefined,
         tgDeleted: Boolean(f.tg_deleted_at),
         tgDeletedAt: f.tg_deleted_at || null,
       }))
@@ -1169,6 +1234,9 @@ postsRouter.delete('/:id/files/:fileId', async (req: AuthenticatedRequest, res) 
     await storage.deleteObject(fileRecord.storage_key);
     if (fileRecord.thumb_key && fileRecord.thumb_key !== fileRecord.storage_key) {
       await storage.deleteObject(fileRecord.thumb_key);
+    }
+    if (fileRecord.live_video_key) {
+      await storage.deleteObject(fileRecord.live_video_key);
     }
   } catch (err) {
     logger.warn('Could not delete a storage object (it may remain as an orphan):', err);
@@ -1533,6 +1601,9 @@ postsRouter.post('/duplicates/resolve', async (req: AuthenticatedRequest, res) =
     await storage.deleteObject(fileRecord.storage_key);
     if (fileRecord.thumb_key && fileRecord.thumb_key !== fileRecord.storage_key) {
       await storage.deleteObject(fileRecord.thumb_key);
+    }
+    if (fileRecord.live_video_key) {
+      await storage.deleteObject(fileRecord.live_video_key);
     }
   } catch (err) {
     logger.warn('Could not delete a storage object (it may remain as an orphan):', err);

@@ -171,6 +171,8 @@ feedRouter.get('/', async (req: AuthenticatedRequest, res) => {
           storageKey: f.storage_key,
           thumbUrl: await storage.getSignedViewUrl(f.thumb_key || f.storage_key),
           viewUrl: await storage.getSignedViewUrl(f.storage_key),
+          liveVideoKey: f.live_video_key || undefined,
+          liveVideoUrl: f.live_video_key ? await storage.getSignedViewUrl(f.live_video_key) : undefined,
           width: f.width,
           height: f.height,
           tgDeleted: Boolean(f.tg_deleted_at),

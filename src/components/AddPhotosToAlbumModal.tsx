@@ -49,6 +49,7 @@ import {
   type UploadItemStatus,
 } from '../utils/uploadQueue.ts';
 import { extractVideoThumbnail } from '../utils/videoThumbnail.ts';
+import { detectMotionPhotoFile, pairLivePhotoFiles } from '../utils/livePhoto.ts';
 import { MB } from '../lib/format.ts';
 import { errMessage } from '../lib/errors.ts';
 
@@ -78,6 +79,13 @@ interface QueuedItem {
   hasImagePreview?: boolean;
   previewPending?: boolean;
   needsConversion?: boolean;
+  liveVideoFile?: File;
+  isMotionPhoto?: boolean;
+}
+
+function getAlbumItemFingerprint(item: { file: File; liveVideoFile?: File }): string {
+  const base = getFileFingerprint(item.file);
+  return item.liveVideoFile ? `${base}__live__${getFileFingerprint(item.liveVideoFile)}` : base;
 }
 
 export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
@@ -198,12 +206,15 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
     }
     if (valid.length === 0) return;
 
-    const newItems: QueuedItem[] = valid.map((f) => {
+    const pairedEntries = pairLivePhotoFiles(valid);
+
+    const newItems: QueuedItem[] = pairedEntries.map(({ file: f, liveVideoFile }) => {
       const serverPreview = needsServerPreview(f);
-      const cachedMeta = loadSavedCompletedMeta(getFileFingerprint(f));
+      const cachedMeta = loadSavedCompletedMeta(getAlbumItemFingerprint({ file: f, liveVideoFile }));
       return {
         id: crypto.randomUUID(),
         file: f,
+        liveVideoFile,
         previewUrl: serverPreview ? '' : URL.createObjectURL(f),
         status: cachedMeta ? ('done' as const) : ('pending' as const),
         progress: cachedMeta ? 100 : 0,
@@ -212,7 +223,7 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
         height: cachedMeta?.height,
         hasImagePreview: f.type.startsWith('image/') && !serverPreview,
         previewPending: serverPreview,
-        needsConversion: willNeedServerConversion(f),
+        needsConversion: willNeedServerConversion(f) || Boolean(liveVideoFile && willNeedServerConversion(liveVideoFile)),
       };
     });
 
@@ -238,6 +249,15 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                 ? { ...item, previewUrl: url || item.previewUrl, hasImagePreview: Boolean(url), previewPending: false }
                 : item
             )
+          );
+        });
+      }
+
+      if (!qItem.liveVideoFile && qItem.file.type.startsWith('image/')) {
+        detectMotionPhotoFile(qItem.file).then((isMotion) => {
+          if (!isMotion) return;
+          setQueueSynced((prev) =>
+            prev.map((item) => (item.id === qItem.id ? { ...item, isMotionPhoto: true } : item))
           );
         });
       }
@@ -338,7 +358,8 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
   // Ultra-HD processing: preserve originals under 4096px, downscale giant images with high quality, extract real JPEG posters for videos
   const prepareBlobs = async (
     file: File,
-    existingThumb?: Blob
+    existingThumb?: Blob,
+    preserveOriginalMain = false
   ): Promise<{ mainBlob: Blob; thumbBlob?: Blob; width: number; height: number }> => {
     if (file.type.startsWith('video/')) {
       if (existingThumb) {
@@ -368,7 +389,8 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
         const naturalHeight = img.naturalHeight || 800;
 
         const maxOriginalDim = 4096;
-        const keepOriginal = naturalWidth <= maxOriginalDim && naturalHeight <= maxOriginalDim && file.size < 25 * MB;
+        const keepOriginal =
+          preserveOriginalMain || (naturalWidth <= maxOriginalDim && naturalHeight <= maxOriginalDim && file.size < 25 * MB);
 
         const maxThumbDimension = 960;
         let tw = naturalWidth;
@@ -498,7 +520,7 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
 
       sourceQueue.forEach((item) => {
         if (item.status === 'done') {
-          clearSavedCompletedMeta(getFileFingerprint(item.file));
+          clearSavedCompletedMeta(getAlbumItemFingerprint(item));
         }
       });
 
@@ -563,7 +585,12 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
             if (!item.mainBlob) {
               updateItem(id, { status: 'resizing', progress: 0, error: undefined, stageLabel: 'Preparing file…' });
               try {
-                const res = await prepareBlobs(item.file, item.thumbBlob);
+                let isMotion = Boolean(item.isMotionPhoto);
+                if (!isMotion && !item.liveVideoFile && item.file.type.startsWith('image/')) {
+                  isMotion = await detectMotionPhotoFile(item.file);
+                  if (isMotion) updateItem(id, { isMotionPhoto: true });
+                }
+                const res = await prepareBlobs(item.file, item.thumbBlob, isMotion);
                 if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
                   updateItem(id, {
                     mainBlob: res.mainBlob,
@@ -593,6 +620,8 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                 throw new Error(`Exceeds ${storageCaps.maxFileSizeLabel} limit`);
               }
 
+              const hasCompanionVideo = Boolean(item.liveVideoFile);
+
               const data = await uploadResumableMedia(payloadBlob, {
                 fileName: item.file.name,
                 mimeType: payloadBlob.type || item.file.type || 'application/octet-stream',
@@ -600,21 +629,48 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                 thumbBlob: item.thumbBlob && item.thumbBlob.type.startsWith('image/') ? item.thumbBlob : undefined,
                 width: item.width || 1200,
                 height: item.height || 800,
-                expectConversion: willNeedServerConversion(item.file),
+                expectConversion: willNeedServerConversion(item.file) || Boolean(item.isMotionPhoto),
                 signal: controller.signal,
                 onProgress: (pct, phase, info) => {
                   if (controller.signal.aborted) return;
+                  const scaledPct = hasCompanionVideo ? Math.max(1, Math.round(pct * 0.6)) : pct;
                   updateItem(id, {
-                    progress: pct,
+                    progress: scaledPct,
                     status: phase === 'converting' ? 'converting' : 'uploading',
                     stageLabel: info?.label,
                   });
                 },
               });
 
+              let liveVideoKey: string | undefined = data.liveVideoKey || undefined;
+              if (item.liveVideoFile) {
+                const liveRes = await uploadResumableMedia(item.liveVideoFile, {
+                  fileName: item.liveVideoFile.name,
+                  mimeType: item.liveVideoFile.type || 'video/quicktime',
+                  lastModified: item.liveVideoFile.lastModified,
+                  width: item.width || 1200,
+                  height: item.height || 800,
+                  expectConversion: willNeedServerConversion(item.liveVideoFile),
+                  signal: controller.signal,
+                  onProgress: (pct, phase, info) => {
+                    if (controller.signal.aborted) return;
+                    const scaledPct = Math.min(99, Math.max(60, Math.round(60 + pct * 0.39)));
+                    updateItem(id, {
+                      progress: scaledPct,
+                      status: phase === 'converting' ? 'converting' : 'uploading',
+                      stageLabel:
+                        info?.label ||
+                        (phase === 'converting' ? 'Converting Live Photo motion…' : 'Uploading Live Photo motion…'),
+                    });
+                  },
+                });
+                liveVideoKey = liveRes.storageKey;
+              }
+
               const uploadedMeta: UploadedFileMeta = {
                 storageKey: data.storageKey,
                 thumbKey: data.thumbKey || data.storageKey,
+                ...(liveVideoKey ? { liveVideoKey } : {}),
                 fileType: inferMediaFileType(data.mimeType || item.file.type || 'image/jpeg', data.fileType),
                 fileSize: data.fileSize || payloadBlob.size,
                 mimeType: data.mimeType || item.file.type || 'image/jpeg',
@@ -622,10 +678,11 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                 height: data.height || item.height || 800,
               };
 
-              saveCompletedMeta(getFileFingerprint(item.file), uploadedMeta);
+              saveCompletedMeta(getAlbumItemFingerprint(item), uploadedMeta);
 
               updateItem(id, {
                 uploadedMeta,
+                isMotionPhoto: item.isMotionPhoto || Boolean(data.liveVideoKey),
                 status: 'done',
                 progress: 100,
                 stageLabel: undefined,
@@ -901,6 +958,15 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                             )}
                             <span className="text-[9px] font-mono text-white">{extLabel}</span>
                           </div>
+                        )}
+                        {(item.liveVideoFile || item.isMotionPhoto) && (
+                          <span
+                            data-testid="album-upload-live-badge"
+                            className="absolute top-1 left-1 px-1.5 py-0.5 rounded-md bg-black/80 border border-amber-400/50 text-amber-300 text-[8.5px] font-bold uppercase tracking-wider flex items-center gap-1 z-10"
+                          >
+                            <span className="inline-block w-2 h-2 rounded-full border border-amber-300" />
+                            <span>LIVE</span>
+                          </span>
                         )}
                         <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/70 text-[9px] font-mono text-white flex items-center gap-0.5 z-10">
                           {item.file.type.startsWith('video/') && <Play className="w-2.5 h-2.5 fill-current text-amber-400" />}

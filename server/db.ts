@@ -379,6 +379,7 @@ function initSchema(db: Db) {
       height INTEGER,
       checksum TEXT,
       tg_deleted_at TEXT,
+      live_video_key TEXT,
       FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
     );
 
@@ -544,6 +545,13 @@ function initSchema(db: Db) {
   // Set when the backing Telegram message was deleted from the channel
   try {
     db.exec('ALTER TABLE post_files ADD COLUMN tg_deleted_at TEXT');
+  } catch {
+    // column already exists (idempotent migration)
+  }
+
+  // Optional companion motion clip storage key for Live Photos / Motion Photos
+  try {
+    db.exec('ALTER TABLE post_files ADD COLUMN live_video_key TEXT');
   } catch {
     // column already exists (idempotent migration)
   }

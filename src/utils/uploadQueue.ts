@@ -10,6 +10,7 @@ export type UploadItemStatus =
 export interface UploadedFileMeta {
   storageKey: string;
   thumbKey?: string;
+  liveVideoKey?: string;
   fileType: 'photo' | 'video' | 'audio';
   mimeType: string;
   fileSize: number;

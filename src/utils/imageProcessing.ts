@@ -1,7 +1,11 @@
 import exifr from 'exifr';
 
 // Client-side resizing (~2048px max dimension) and thumbnail (~400px) with resilient fallback
-export async function resizeImage(file: File): Promise<{ mainBlob: Blob; thumbBlob?: Blob; width: number; height: number }> {
+export async function resizeImage(
+  file: File,
+  options?: { preserveOriginalMain?: boolean }
+): Promise<{ mainBlob: Blob; thumbBlob?: Blob; width: number; height: number }> {
+  const preserveOriginalMain = Boolean(options?.preserveOriginalMain);
   return new Promise((resolve) => {
     // If not an image or SVG/GIF, pass through directly
     if (!file.type.startsWith('image/') || file.type.includes('svg') || file.type.includes('gif')) {
@@ -30,14 +34,14 @@ export async function resizeImage(file: File): Promise<{ mainBlob: Blob; thumbBl
         const originalHeight = img.naturalHeight || img.height || 600;
 
         // 1. High-Fidelity Main Image:
-        // If image is within 4096px (Ultra-HD 4K) and under 25MB, preserve the original untouched file
-        // to retain maximum crispness, original camera color space, and zero compression loss!
+        // If image is within 4096px (Ultra-HD 4K) and under 25MB — or if preserveOriginalMain is set
+        // (e.g. Android Motion Photos containing an embedded MP4 tail) — preserve the original untouched file!
         const maxDim = 4096;
         let mainBlob: Blob = file;
         let targetWidth = originalWidth;
         let targetHeight = originalHeight;
 
-        if (originalWidth > maxDim || originalHeight > maxDim) {
+        if (!preserveOriginalMain && (originalWidth > maxDim || originalHeight > maxDim)) {
           if (targetWidth > targetHeight) {
             targetHeight = Math.round((targetHeight * maxDim) / targetWidth);
             targetWidth = maxDim;

@@ -77,8 +77,8 @@ export function canAccessStorageKey(viewer: Viewer, rawKey: string): boolean {
   const candidates = alternateKeys(key);
   const placeholders = candidates.map(() => '?').join(',');
   let rows = queryAll<{ post_id: string }>(
-    `SELECT DISTINCT post_id FROM post_files WHERE storage_key IN (${placeholders}) OR thumb_key IN (${placeholders})`,
-    [...candidates, ...candidates]
+    `SELECT DISTINCT post_id FROM post_files WHERE storage_key IN (${placeholders}) OR thumb_key IN (${placeholders}) OR live_video_key IN (${placeholders})`,
+    [...candidates, ...candidates, ...candidates]
   );
 
   // Telegram message keys: tgmsg:<id>/<name> (the name part can differ between URLs and stored keys)
@@ -86,8 +86,8 @@ export function canAccessStorageKey(viewer: Viewer, rawKey: string): boolean {
   if (rows.length === 0 && tg) {
     const prefix = `tgmsg:${tg[1]}/%`;
     rows = queryAll<{ post_id: string }>(
-      'SELECT DISTINCT post_id FROM post_files WHERE storage_key LIKE ? OR thumb_key LIKE ?',
-      [prefix, prefix]
+      'SELECT DISTINCT post_id FROM post_files WHERE storage_key LIKE ? OR thumb_key LIKE ? OR live_video_key LIKE ?',
+      [prefix, prefix, prefix]
     );
   }
 
@@ -117,8 +117,8 @@ export function canAccessTelegramMessage(viewer: Viewer, msgId: string): boolean
     );
   }
   const rows = queryAll<{ post_id: string }>(
-    'SELECT DISTINCT post_id FROM post_files WHERE storage_key LIKE ? OR thumb_key LIKE ?',
-    [prefix, prefix]
+    'SELECT DISTINCT post_id FROM post_files WHERE storage_key LIKE ? OR thumb_key LIKE ? OR live_video_key LIKE ?',
+    [prefix, prefix, prefix]
   );
   return rows.some((r) => canUserViewPost(viewer.id, viewer.role, r.post_id).canView);
 }

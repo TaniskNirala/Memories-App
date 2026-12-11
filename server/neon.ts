@@ -264,10 +264,12 @@ const SCHEMA_STATEMENTS: string[] = [
     width INTEGER,
     height INTEGER,
     checksum TEXT,
-    tg_deleted_at TEXT
+    tg_deleted_at TEXT,
+    live_video_key TEXT
   )`,
   `ALTER TABLE post_files ADD COLUMN IF NOT EXISTS checksum TEXT`,
   `ALTER TABLE post_files ADD COLUMN IF NOT EXISTS tg_deleted_at TEXT`,
+  `ALTER TABLE post_files ADD COLUMN IF NOT EXISTS live_video_key TEXT`,
   `CREATE TABLE IF NOT EXISTS albums (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,

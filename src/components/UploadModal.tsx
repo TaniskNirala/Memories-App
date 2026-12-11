@@ -54,6 +54,7 @@ import {
   type UploadItemStatus,
 } from '../utils/uploadQueue.ts';
 import { extractVideoThumbnail } from '../utils/videoThumbnail.ts';
+import { detectMotionPhotoFile, pairLivePhotoFiles } from '../utils/livePhoto.ts';
 import { MB } from '../lib/format.ts';
 import { resizeImage, extractPhotoDate } from '../utils/imageProcessing.ts';
 import { errMessage } from '../lib/errors.ts';
@@ -86,6 +87,15 @@ interface QueuedFile {
   height?: number;
   detectedDate?: string;
   hasImagePreview?: boolean;
+  /** Companion short video for paired Apple iOS Live Photos */
+  liveVideoFile?: File;
+  /** True when the JPEG contains an embedded Android/Samsung Motion Photo video */
+  isMotionPhoto?: boolean;
+}
+
+function getQueueItemFingerprint(item: { file: File; liveVideoFile?: File }): string {
+  const base = getFileFingerprint(item.file);
+  return item.liveVideoFile ? `${base}__live__${getFileFingerprint(item.liveVideoFile)}` : base;
 }
 
 export const UploadModal: React.FC<UploadModalProps> = ({
@@ -336,12 +346,15 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     }
     if (validFiles.length === 0) return;
 
-    const newFiles: QueuedFile[] = validFiles.map((f) => {
+    const pairedEntries = pairLivePhotoFiles(validFiles);
+
+    const newFiles: QueuedFile[] = pairedEntries.map(({ file: f, liveVideoFile }) => {
       const serverPreview = needsServerPreview(f);
-      const cachedMeta = loadSavedCompletedMeta(getFileFingerprint(f));
+      const cachedMeta = loadSavedCompletedMeta(getQueueItemFingerprint({ file: f, liveVideoFile }));
       return {
         id: crypto.randomUUID(),
         file: f,
+        liveVideoFile,
         previewUrl: serverPreview ? '' : URL.createObjectURL(f),
         status: cachedMeta ? ('done' as const) : ('pending' as const),
         progress: cachedMeta ? 100 : 0,
@@ -350,7 +363,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         uploadedMeta: cachedMeta || undefined,
         width: cachedMeta?.width,
         height: cachedMeta?.height,
-        needsConversion: willNeedServerConversion(f),
+        needsConversion: willNeedServerConversion(f) || Boolean(liveVideoFile && willNeedServerConversion(liveVideoFile)),
         previewPending: serverPreview,
         hasImagePreview: f.type.startsWith('image/') && !serverPreview,
       };
@@ -358,7 +371,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
     setQueueSynced((prev) => [...prev, ...newFiles]);
 
-    // Extract real JPEG poster frames for videos and server JPEG previews for HEIC/TIFF/RAW images
+    // Extract real JPEG poster frames for videos, server JPEG previews for HEIC/TIFF/RAW images,
+    // and detect embedded Android/Samsung Motion Photo JPEGs
     for (const qItem of newFiles) {
       if (qItem.file.type.startsWith('video/')) {
         extractVideoThumbnail(qItem.file).then((thumb) => {
@@ -394,15 +408,26 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           );
         });
       }
+
+      if (!qItem.liveVideoFile && qItem.file.type.startsWith('image/')) {
+        detectMotionPhotoFile(qItem.file).then((isMotion) => {
+          if (!isMotion) return;
+          setQueueSynced((prev) =>
+            prev.map((item) =>
+              item.id === qItem.id ? { ...item, isMotionPhoto: true } : item
+            )
+          );
+        });
+      }
     }
 
     // Check for duplicate photos in the selected files
-    checkDuplicates(validFiles);
+    checkDuplicates(pairedEntries.map((e) => e.file));
 
     // Inspect files for EXIF DateTimeOriginal / Capture Date
     let detected: string | null = null;
-    for (const f of validFiles) {
-      const d = await extractPhotoDate(f);
+    for (const entry of pairedEntries) {
+      const d = await extractPhotoDate(entry.file);
       if (d) {
         detected = d;
         break;
@@ -517,6 +542,43 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     });
   };
 
+  const splitLivePhotoItem = (id: string) => {
+    setQueueSynced((prev) => {
+      const idx = prev.findIndex((item) => item.id === id);
+      if (idx === -1) return prev;
+      const target = prev[idx];
+      if (!target.liveVideoFile) return prev;
+      const vidFile = target.liveVideoFile;
+      const videoItem: QueuedFile = {
+        id: crypto.randomUUID(),
+        file: vidFile,
+        previewUrl: URL.createObjectURL(vidFile),
+        status: 'pending',
+        progress: 0,
+        needsConversion: willNeedServerConversion(vidFile),
+        hasImagePreview: false,
+      };
+      extractVideoThumbnail(vidFile).then((thumb) => {
+        if (!thumb) return;
+        setQueueSynced((curr) =>
+          curr.map((it) =>
+            it.id === videoItem.id
+              ? { ...it, previewUrl: thumb.previewUrl, thumbBlob: thumb.thumbBlob, width: thumb.width, height: thumb.height, hasImagePreview: true }
+              : it
+          )
+        );
+      });
+      const updatedPhoto: QueuedFile = {
+        ...target,
+        liveVideoFile: undefined,
+        needsConversion: willNeedServerConversion(target.file),
+      };
+      const next = [...prev];
+      next.splice(idx, 1, updatedPhoto, videoItem);
+      return next;
+    });
+  };
+
   const cancelQueueItem = (id: string) => {
     const ctrl = controllersRef.current.get(id);
     if (ctrl) {
@@ -616,7 +678,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       // Clear completed-upload recovery cache for published files
       sourceQueue.forEach((item) => {
         if (item.status === 'done') {
-          clearSavedCompletedMeta(getFileFingerprint(item.file));
+          clearSavedCompletedMeta(getQueueItemFingerprint(item));
         }
       });
 
@@ -688,7 +750,15 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               updateItem(id, { status: 'resizing', progress: 0, error: undefined, stageLabel: 'Preparing file…' });
               try {
                 if (item.file.type.startsWith('image/')) {
-                  const { mainBlob, thumbBlob, width, height } = await resizeImage(item.file);
+                  // Ensure Motion Photo detection finishes before deciding whether to resize the JPEG
+                  let isMotion = Boolean(item.isMotionPhoto);
+                  if (!isMotion && !item.liveVideoFile) {
+                    isMotion = await detectMotionPhotoFile(item.file);
+                    if (isMotion) updateItem(id, { isMotionPhoto: true });
+                  }
+                  const { mainBlob, thumbBlob, width, height } = await resizeImage(item.file, {
+                    preserveOriginalMain: isMotion,
+                  });
                   if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
                     updateItem(id, { mainBlob, thumbBlob, width, height });
                   }
@@ -734,6 +804,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 throw new Error(`Exceeds ${storageCaps.maxFileSizeLabel} limit`);
               }
 
+              const hasCompanionVideo = Boolean(item.liveVideoFile);
+
               const data = await uploadResumableMedia(payloadBlob, {
                 fileName: item.file.name,
                 mimeType: payloadBlob.type || item.file.type || 'application/octet-stream',
@@ -741,21 +813,56 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 thumbBlob: item.thumbBlob && item.thumbBlob.type.startsWith('image/') ? item.thumbBlob : undefined,
                 width: item.width || 1200,
                 height: item.height || 800,
-                expectConversion: Boolean(item.needsConversion),
+                expectConversion: Boolean(item.needsConversion || item.isMotionPhoto),
                 signal: controller.signal,
                 onProgress: (pct, phase, info) => {
                   if (controller.signal.aborted) return;
+                  const scaledPct = hasCompanionVideo ? Math.max(1, Math.round(pct * 0.6)) : pct;
                   updateItem(id, {
-                    progress: pct,
+                    progress: scaledPct,
                     status: phase === 'converting' ? 'converting' : 'uploading',
                     stageLabel: info?.label,
                   });
                 },
               });
 
+              // For paired Apple iOS Live Photos, upload the companion motion video and link its storageKey
+              let liveVideoKey: string | undefined = data.liveVideoKey || undefined;
+              if (item.liveVideoFile) {
+                if (
+                  storageCaps &&
+                  storageCaps.maxFileSizeBytes > 0 &&
+                  item.liveVideoFile.size > storageCaps.maxFileSizeBytes
+                ) {
+                  throw new Error(`Live Photo motion exceeds ${storageCaps.maxFileSizeLabel} limit`);
+                }
+                const liveRes = await uploadResumableMedia(item.liveVideoFile, {
+                  fileName: item.liveVideoFile.name,
+                  mimeType: item.liveVideoFile.type || 'video/quicktime',
+                  lastModified: item.liveVideoFile.lastModified,
+                  width: item.width || 1200,
+                  height: item.height || 800,
+                  expectConversion: willNeedServerConversion(item.liveVideoFile),
+                  signal: controller.signal,
+                  onProgress: (pct, phase, info) => {
+                    if (controller.signal.aborted) return;
+                    const scaledPct = Math.min(99, Math.max(60, Math.round(60 + pct * 0.39)));
+                    updateItem(id, {
+                      progress: scaledPct,
+                      status: phase === 'converting' ? 'converting' : 'uploading',
+                      stageLabel:
+                        info?.label ||
+                        (phase === 'converting' ? 'Converting Live Photo motion…' : 'Uploading Live Photo motion…'),
+                    });
+                  },
+                });
+                liveVideoKey = liveRes.storageKey;
+              }
+
               const uploadedMeta: UploadedFileMeta = {
                 storageKey: data.storageKey,
                 thumbKey: data.thumbKey,
+                ...(liveVideoKey ? { liveVideoKey } : {}),
                 fileType: inferMediaFileType(data.mimeType || item.file.type || 'image/jpeg', data.fileType),
                 mimeType: data.mimeType || item.file.type || 'image/jpeg',
                 fileSize: data.fileSize || item.file.size,
@@ -764,12 +871,13 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               };
 
               // Persist completed upload meta so a mobile tab reload won't lose finished items
-              saveCompletedMeta(getFileFingerprint(item.file), uploadedMeta);
+              saveCompletedMeta(getQueueItemFingerprint(item), uploadedMeta);
 
               updateItem(id, {
                 mainStorageKey: data.storageKey,
                 thumbStorageKey: data.thumbKey,
                 uploadedMeta,
+                isMotionPhoto: item.isMotionPhoto || Boolean(data.liveVideoKey),
                 status: 'done',
                 stageLabel: undefined,
                 error: undefined,
@@ -1159,6 +1267,35 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                         </div>
                       )}
 
+                      {(item.liveVideoFile || item.isMotionPhoto) && (
+                        <div
+                          data-testid="upload-live-badge"
+                          className="absolute top-1 left-1 px-1.5 py-0.5 rounded-md bg-black/80 backdrop-blur-sm border border-amber-400/50 text-amber-300 text-[8.5px] font-bold uppercase tracking-wider flex items-center gap-1 z-10 shadow-xs"
+                          title={
+                            item.liveVideoFile
+                              ? `Live Photo paired with ${item.liveVideoFile.name}`
+                              : 'Motion Photo detected — motion clip will be extracted automatically'
+                          }
+                        >
+                          <span className="inline-block w-2 h-2 rounded-full border border-amber-300 ring-1 ring-amber-300/60 ring-offset-1 ring-offset-black/80" />
+                          <span>LIVE</span>
+                        </div>
+                      )}
+
+                      {item.liveVideoFile && !isProcessing && item.status !== 'done' && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            splitLivePhotoItem(item.id);
+                          }}
+                          title="Split into separate photo and video"
+                          className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/80 hover:bg-neutral-800 border border-white/20 text-white/90 text-[8.5px] font-semibold z-20 cursor-pointer transition"
+                        >
+                          Split
+                        </button>
+                      )}
+
                       {item.needsConversion && item.status === 'pending' && (
                         <div
                           className={`absolute ${
@@ -1171,7 +1308,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
                       {/* Duplicate Badge */}
                       {detectedDuplicates.some((d) => d.fileName === item.file.name) && (
-                        <div className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-amber-500 text-neutral-950 font-bold text-[9px] uppercase tracking-wider flex items-center gap-0.5 z-10 shadow-xs">
+                        <div className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-amber-500 text-neutral-950 font-bold text-[9px] uppercase tracking-wider flex items-center gap-0.5 z-10 shadow-xs">
                           <Copy className="w-2.5 h-2.5" />
                           <span>Duplicate</span>
                         </div>

@@ -49,6 +49,8 @@ export interface PostFile {
   thumbKey?: string;
   thumbUrl: string;
   viewUrl: string;
+  liveVideoKey?: string;
+  liveVideoUrl?: string;
   fileSize?: number;
   mimeType?: string;
   width?: number;

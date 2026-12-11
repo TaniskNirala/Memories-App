@@ -38,7 +38,9 @@ import { CaptionSuggestionsModal } from './CaptionSuggestionsModal.tsx';
 import { CircleImageEditorModal, CircleImageKind } from './CircleImageEditorModal.tsx';
 import { Avatar } from './ui/kit.tsx';
 import { isVideoMedia, isAudioMedia, getVideoPosterUrl } from '../utils/videoThumbnail.ts';
+import { isLivePhotoMedia } from '../utils/livePhoto.ts';
 import { withCompatParam, isNonWebMediaUrl, triggerVideoCompatFallback } from '../utils/mediaCompat.ts';
+import { LivePhotoBadge, LivePhotoPlayer } from './LivePhotoPlayer.tsx';
 
 interface MediaViewerModalProps {
   item: FeedItem | null;
@@ -882,8 +884,11 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                   )}
 
                   {/* Corner Badge */}
-                  <div className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-black/75 text-white text-[10px] font-mono border border-white/10">
-                    {isAudioMedia(file) ? `AUDIO #${idx + 1}` : isVideoMedia(file) ? `VIDEO #${idx + 1}` : `#${idx + 1}`}
+                  <div className="absolute top-2 left-2 flex items-center gap-1.5 z-10">
+                    <div className="px-2 py-0.5 rounded-md bg-black/75 text-white text-[10px] font-mono border border-white/10">
+                      {isAudioMedia(file) ? `AUDIO #${idx + 1}` : isVideoMedia(file) ? `VIDEO #${idx + 1}` : `#${idx + 1}`}
+                    </div>
+                    {isLivePhotoMedia(file) && <LivePhotoBadge />}
                   </div>
                   {file.tgDeleted && <TgDeletedBadge compact />}
 
@@ -1067,7 +1072,50 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                 zoom > 1 ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-zoom-in'
               }`}
             >
-              {currentFile && (
+              {currentFile && isLivePhotoMedia(currentFile) && currentFile.liveVideoUrl ? (
+                <LivePhotoPlayer
+                  key={currentFile.id || currentFile.viewUrl}
+                  stillSrc={currentFile.viewUrl || currentFile.thumbUrl}
+                  liveVideoSrc={currentFile.liveVideoUrl}
+                  alt={item.caption || 'Live Photo view'}
+                  mode="contain"
+                  loading="eager"
+                  disableHold={zoom > 1.05}
+                  badgePosition="top-left"
+                  onImageLoad={() => setConvertingNotice(null)}
+                  onImageError={(e) => {
+                    const target = e.currentTarget;
+                    const stage = target.dataset.triedFallback || '0';
+                    if (stage === '0') {
+                      const compat = withCompatParam(target.currentSrc || target.src);
+                      if (compat && compat !== (target.currentSrc || target.src)) {
+                        target.dataset.triedFallback = '1';
+                        setConvertingNotice({ label: 'Converting photo for your browser…', pct: 18 });
+                        target.src = compat;
+                        return;
+                      }
+                    }
+                    if ((stage === '0' || stage === '1') && currentFile.storageKey) {
+                      target.dataset.triedFallback = '2';
+                      setConvertingNotice({ label: 'Converting photo for your browser…', pct: 30 });
+                      target.src = withCompatParam(
+                        `/api/storage/view?key=${encodeURIComponent(currentFile.storageKey)}`
+                      );
+                      return;
+                    }
+                    setConvertingNotice(null);
+                  }}
+                  mediaTransformStyle={{
+                    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                    transformOrigin: 'center center',
+                    transition: isDragging ? 'none' : 'transform 0.12s cubic-bezier(0.2, 0, 0.2, 1)',
+                  }}
+                  mediaSizeStyle={{
+                    maxHeight: '75vh',
+                    maxWidth: '92vw',
+                  }}
+                />
+              ) : currentFile ? (
                 <img
                   src={currentFile.viewUrl || currentFile.thumbUrl}
                   alt={item.caption || 'Memory view'}
@@ -1105,7 +1153,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                   }}
                   className="w-auto h-auto object-contain rounded-xl shadow-2xl select-none pointer-events-none will-change-transform"
                 />
-              )}
+              ) : null}
 
               {/* Helpful pan hint when zoomed in */}
               {zoom > 1.1 && (

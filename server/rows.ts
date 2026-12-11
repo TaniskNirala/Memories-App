@@ -83,6 +83,7 @@ export interface PostFilesRow {
   height: number | null;
   checksum: string | null;
   tg_deleted_at: string | null;
+  live_video_key: string | null;
 }
 
 export interface AlbumsRow {
@@ -277,6 +278,7 @@ export interface Row {
   tg_deleted_at: string | null;
   theme_preference: string | null;
   thumb_key: string;
+  live_video_key: string | null;
   title: string;
   token: string;
   type: string;

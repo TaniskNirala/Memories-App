@@ -5,8 +5,10 @@ import { useAuth, apiFetch } from '../context/AuthContext.tsx';
 import { AddPhotosToAlbumModal } from './AddPhotosToAlbumModal.tsx';
 import { ViewingPermissionsModal } from './ViewingPermissionsModal.tsx';
 import { isVideoMedia, isAudioMedia, getVideoPosterUrl } from '../utils/videoThumbnail.ts';
+import { isLivePhotoMedia } from '../utils/livePhoto.ts';
 import { withCompatParam, triggerVideoCompatFallback } from '../utils/mediaCompat.ts';
 import { TgDeletedBadge } from './TgDeletedBadge.tsx';
+import { LivePhotoBadge } from './LivePhotoPlayer.tsx';
 import { Avatar } from './ui/kit.tsx';
 import { useFeedback } from './ui/Feedback.tsx';
 
@@ -599,9 +601,10 @@ export const CollectionDetailModal: React.FC<CollectionDetailModalProps> = ({
                       </div>
                     </>
                   ) : (
-                    <img
-                      src={item.thumbUrl || item.viewUrl}
-                      alt={item.caption || 'Event photo'}
+                    <>
+                      <img
+                        src={item.thumbUrl || item.viewUrl}
+                        alt={item.caption || 'Event photo'}
                       loading="lazy"
                       decoding="async"
                       referrerPolicy="no-referrer"
@@ -638,6 +641,8 @@ export const CollectionDetailModal: React.FC<CollectionDetailModalProps> = ({
                       }}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
                     />
+                      {isLivePhotoMedia(item) && <LivePhotoBadge className="absolute top-1.5 left-1.5 z-10" />}
+                    </>
                   )}
                   {item.tgDeleted && <TgDeletedBadge compact />}
                   {item.caption && (

@@ -26,9 +26,16 @@ import exifr from 'exifr';
 import { apiFetch } from '../context/AuthContext.tsx';
 import {
   fetchStorageCapabilities,
-  uploadFileWithProgress,
+  uploadResumableMedia,
   StorageCapabilitiesResponse,
 } from '../utils/uploadWithProgress.ts';
+import {
+  acquireUploadWakeLock,
+  clearSavedCompletedMeta,
+  getFileFingerprint,
+  loadSavedCompletedMeta,
+  saveCompletedMeta,
+} from '../utils/resumableUpload.ts';
 import {
   collectCompletedFiles,
   getQueueStats,
@@ -149,6 +156,13 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
     }
   }, [isOpen]);
 
+  // Keep mobile screen awake during active uploads so screen auto-lock doesn't break transfers
+  useEffect(() => {
+    if (!isProcessing) return;
+    const lock = acquireUploadWakeLock();
+    return () => lock.release();
+  }, [isProcessing]);
+
   const fetchLibraryPosts = async () => {
     setLoadingLibrary(true);
     try {
@@ -186,12 +200,16 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
 
     const newItems: QueuedItem[] = valid.map((f) => {
       const serverPreview = needsServerPreview(f);
+      const cachedMeta = loadSavedCompletedMeta(getFileFingerprint(f));
       return {
         id: crypto.randomUUID(),
         file: f,
         previewUrl: serverPreview ? '' : URL.createObjectURL(f),
-        status: 'pending' as const,
-        progress: 0,
+        status: cachedMeta ? ('done' as const) : ('pending' as const),
+        progress: cachedMeta ? 100 : 0,
+        uploadedMeta: cachedMeta || undefined,
+        width: cachedMeta?.width,
+        height: cachedMeta?.height,
         hasImagePreview: f.type.startsWith('image/') && !serverPreview,
         previewPending: serverPreview,
         needsConversion: willNeedServerConversion(f),
@@ -478,6 +496,12 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
         }
       }
 
+      sourceQueue.forEach((item) => {
+        if (item.status === 'done') {
+          clearSavedCompletedMeta(getFileFingerprint(item.file));
+        }
+      });
+
       onSuccess();
       onClose();
       return true;
@@ -524,109 +548,116 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
     try {
       const idsToProcess = nextQueue.filter((it) => targetIds.has(it.id)).map((it) => it.id);
 
-      // 1. Prepare blobs only for targeted items not yet prepared
-      for (const id of idsToProcess) {
-        if (batchCanceledRef.current) break;
-        const current = queueRef.current.find((q) => q.id === id);
-        if (!current || current.status !== 'pending') continue;
-        if (current.mainBlob) continue;
-
-        updateItem(id, { status: 'resizing', progress: 0, error: undefined });
-        try {
-          const res = await prepareBlobs(current.file, current.thumbBlob);
-          if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
-            updateItem(id, {
-              mainBlob: res.mainBlob,
-              thumbBlob: res.thumbBlob,
-              width: res.width,
-              height: res.height,
-            });
-          }
-        } catch {
-          if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
-            updateItem(id, { mainBlob: current.file });
-          }
-        }
-      }
-
-      // 2. Upload targeted items with per-item AbortController (skipping done/canceled)
+      // Prepare & upload concurrently (2 workers) with resumable parallel chunks
       if (!batchCanceledRef.current) {
-        for (const id of idsToProcess) {
-          if (batchCanceledRef.current) break;
-          const item = queueRef.current.find((q) => q.id === id);
-          if (!item || item.status === 'done' || item.status === 'canceled') continue;
+        const concurrency = 2;
+        let currentIndex = 0;
 
-          const controller = new AbortController();
-          controllersRef.current.set(id, controller);
+        const uploadWorker = async () => {
+          while (currentIndex < idsToProcess.length) {
+            if (batchCanceledRef.current) break;
+            const id = idsToProcess[currentIndex++];
+            let item = queueRef.current.find((q) => q.id === id);
+            if (!item || item.status === 'done' || item.status === 'canceled') continue;
 
-          updateItem(id, { status: 'uploading', progress: 1, error: undefined, stageLabel: 'Uploading file…' });
-
-          try {
-            const payloadBlob = item.mainBlob || item.file;
-            if (storageCaps && storageCaps.maxFileSizeBytes > 0 && payloadBlob.size > storageCaps.maxFileSizeBytes) {
-              throw new Error(`Exceeds ${storageCaps.maxFileSizeLabel} limit`);
+            if (!item.mainBlob) {
+              updateItem(id, { status: 'resizing', progress: 0, error: undefined, stageLabel: 'Preparing file…' });
+              try {
+                const res = await prepareBlobs(item.file, item.thumbBlob);
+                if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
+                  updateItem(id, {
+                    mainBlob: res.mainBlob,
+                    thumbBlob: res.thumbBlob,
+                    width: res.width,
+                    height: res.height,
+                  });
+                }
+              } catch {
+                if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
+                  updateItem(id, { mainBlob: item.file });
+                }
+              }
             }
 
-            const formData = new FormData();
-            formData.append('file', payloadBlob, item.file.name);
-            if (item.thumbBlob && item.thumbBlob.type.startsWith('image/')) {
-              const baseName = item.file.name.replace(/\.[^.]+$/, '');
-              formData.append('thumb', item.thumbBlob, `thumb_${baseName}.jpg`);
-            }
-            formData.append('width', String(item.width || 1200));
-            formData.append('height', String(item.height || 800));
+            item = queueRef.current.find((q) => q.id === id);
+            if (!item || item.status === 'done' || item.status === 'canceled' || batchCanceledRef.current) continue;
 
-            const data = await uploadFileWithProgress(formData, {
-              useTwoPhaseSse: true,
-              expectConversion: willNeedServerConversion(item.file),
-              signal: controller.signal,
-              onProgress: (pct, phase, info) => {
-                if (controller.signal.aborted) return;
+            const controller = new AbortController();
+            controllersRef.current.set(id, controller);
+
+            updateItem(id, { status: 'uploading', progress: 1, error: undefined, stageLabel: 'Starting upload…' });
+
+            try {
+              const payloadBlob = item.mainBlob || item.file;
+              if (storageCaps && storageCaps.maxFileSizeBytes > 0 && payloadBlob.size > storageCaps.maxFileSizeBytes) {
+                throw new Error(`Exceeds ${storageCaps.maxFileSizeLabel} limit`);
+              }
+
+              const data = await uploadResumableMedia(payloadBlob, {
+                fileName: item.file.name,
+                mimeType: payloadBlob.type || item.file.type || 'application/octet-stream',
+                lastModified: item.file.lastModified,
+                thumbBlob: item.thumbBlob && item.thumbBlob.type.startsWith('image/') ? item.thumbBlob : undefined,
+                width: item.width || 1200,
+                height: item.height || 800,
+                expectConversion: willNeedServerConversion(item.file),
+                signal: controller.signal,
+                onProgress: (pct, phase, info) => {
+                  if (controller.signal.aborted) return;
+                  updateItem(id, {
+                    progress: pct,
+                    status: phase === 'converting' ? 'converting' : 'uploading',
+                    stageLabel: info?.label,
+                  });
+                },
+              });
+
+              const uploadedMeta: UploadedFileMeta = {
+                storageKey: data.storageKey,
+                thumbKey: data.thumbKey || data.storageKey,
+                fileType: inferMediaFileType(data.mimeType || item.file.type || 'image/jpeg', data.fileType),
+                fileSize: data.fileSize || payloadBlob.size,
+                mimeType: data.mimeType || item.file.type || 'image/jpeg',
+                width: data.width || item.width || 1200,
+                height: data.height || item.height || 800,
+              };
+
+              saveCompletedMeta(getFileFingerprint(item.file), uploadedMeta);
+
+              updateItem(id, {
+                uploadedMeta,
+                status: 'done',
+                progress: 100,
+                stageLabel: undefined,
+                error: undefined,
+              });
+            } catch (err) {
+              if (isUploadAbortError(err) || controller.signal.aborted) {
                 updateItem(id, {
-                  progress: pct,
-                  status: phase === 'converting' ? 'converting' : 'uploading',
-                  stageLabel: info?.label,
+                  status: 'canceled',
+                  progress: 0,
+                  stageLabel: undefined,
+                  error: 'Canceled',
                 });
-              },
-            });
-
-            const uploadedMeta: UploadedFileMeta = {
-              storageKey: data.storageKey,
-              thumbKey: data.thumbKey || data.storageKey,
-              fileType: inferMediaFileType(data.mimeType || item.file.type || 'image/jpeg', data.fileType),
-              fileSize: data.fileSize || payloadBlob.size,
-              mimeType: data.mimeType || item.file.type || 'image/jpeg',
-              width: data.width || item.width || 1200,
-              height: data.height || item.height || 800,
-            };
-
-            updateItem(id, {
-              uploadedMeta,
-              status: 'done',
-              progress: 100,
-              stageLabel: undefined,
-              error: undefined,
-            });
-          } catch (err) {
-            if (isUploadAbortError(err) || controller.signal.aborted) {
-              updateItem(id, {
-                status: 'canceled',
-                progress: 0,
-                stageLabel: undefined,
-                error: 'Canceled',
-              });
-            } else {
-              console.error('Add photos upload error for', item.file.name, err);
-              updateItem(id, {
-                status: 'error',
-                stageLabel: undefined,
-                error: errMessage(err) || 'Upload failed',
-              });
+              } else {
+                console.error('Add photos upload error for', item.file.name, err);
+                updateItem(id, {
+                  status: 'error',
+                  stageLabel: undefined,
+                  error: errMessage(err) || 'Upload failed',
+                });
+              }
+            } finally {
+              controllersRef.current.delete(id);
             }
-          } finally {
-            controllersRef.current.delete(id);
           }
-        }
+        };
+
+        const workers = Array.from(
+          { length: Math.min(concurrency, Math.max(1, idsToProcess.length)) },
+          () => uploadWorker()
+        );
+        await Promise.all(workers);
       }
 
       // 3. Auto-commit only when not canceled and every queued file succeeded
@@ -1083,6 +1114,11 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                         style={{ width: `${Math.max(4, stats.overallProgress)}%` }}
                       />
                     </div>
+                    {!isPublishing && (
+                      <p className="text-[10.5px] text-[var(--text-muted)] leading-snug">
+                        Resumable upload · progress is saved automatically if your screen locks or connection drops.
+                      </p>
+                    )}
                   </div>
                 );
               })()}

@@ -281,7 +281,23 @@ export async function makeWebCompatible(
   if (info.video === 'h264' && !isTenBitOrOddPixFmt) {
     args.push('-c:v', 'copy');
   } else {
-    args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-profile:v', 'high', '-level:v', '4.1', '-pix_fmt', 'yuv420p');
+    // ultrafast is 3-5x faster than veryfast on low-vCPU cloud instances while keeping crisp visual quality
+    args.push(
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-crf',
+      '23',
+      '-threads',
+      '0',
+      '-profile:v',
+      'high',
+      '-level:v',
+      '4.1',
+      '-pix_fmt',
+      'yuv420p'
+    );
   }
 
   if (info.audio === 'aac' || !info.audio) {
@@ -295,6 +311,7 @@ export async function makeWebCompatible(
   const started = Date.now();
   if (
     await runFfmpeg(ffmpeg, args, {
+      timeoutMs: 300000,
       durationSec: info.durationSec,
       onProgress: (pct) => opts.onProgress?.(pct, label),
     })

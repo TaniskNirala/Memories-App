@@ -1,7 +1,7 @@
 import { safeExtension, isAllowedUploadMime, isAllowedMediaName, isAllowedImageUploadMime, mimeFromName } from '../security/media.ts';
 import { makeWebCompatible, generateServerThumbnail, type UploadedFile } from '../media/transcode.ts';
 import { convertImageToJpeg } from '../media/heic.ts';
-import { Router, Response } from 'express';
+import express, { Router, Response } from 'express';
 import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
@@ -15,6 +15,11 @@ import { avatarUrlFor } from '../security/avatars.ts';
 import { logger, errMessage } from '../logger.ts';
 import { canUserViewPost } from '../security/postAccess.ts';
 import { uploadProgressClients, emitStageProgress, emitUploadProgress, emitUploadDone } from '../uploadProgress.ts';
+import {
+  uploadSessionManager,
+  MAX_CHUNK_SIZE,
+  type UploadSessionResult,
+} from '../uploadSessions.ts';
 import { computeFileSha256 } from '../security/fileHash.ts';
 import { MB, GB } from '../limits.ts';
 import type { Row } from '../rows.ts';
@@ -67,6 +72,137 @@ const USER_QUOTA_BYTES = (() => {
   return Number.isFinite(mb) && mb > 0 ? mb * MB : 0;
 })();
 
+function checkUserStorageQuota(userId: string, additionalBytes: number): boolean {
+  if (USER_QUOTA_BYTES <= 0) return true;
+  const used = queryOne<{ total: number }>(
+    'SELECT COALESCE(SUM(pf.file_size), 0) AS total FROM post_files pf JOIN posts p ON p.id = pf.post_id WHERE p.owner_id = ?',
+    [userId]
+  );
+  return (used?.total || 0) + additionalBytes <= USER_QUOTA_BYTES;
+}
+
+/**
+ * Shared post-upload pipeline: format conversion -> thumbnail -> SHA-256 -> cloud storage sync.
+ * Used by both direct multipart uploads (`/upload-file`) and async resumable session completion.
+ */
+async function finalizeUploadedMediaFile(params: {
+  userId: string;
+  mainFile: UploadedFile;
+  thumbFile?: UploadedFile;
+  widthHint?: number;
+  heightHint?: number;
+  onConvertingProgress?: (pct: number, label: string) => void;
+  onCloudProgress?: (pct: number) => void;
+}): Promise<UploadSessionResult> {
+  const { userId, mainFile, thumbFile, widthHint, heightHint, onConvertingProgress, onCloudProgress } = params;
+  const caps = getStorageCapabilities();
+
+  const compatInfo = await makeWebCompatible(mainFile, {
+    onProgress: onConvertingProgress,
+  });
+
+  let activeThumbFile: UploadedFile | undefined = thumbFile;
+  if (activeThumbFile) {
+    await makeWebCompatible(activeThumbFile);
+  }
+
+  // Generate a real JPEG thumbnail on the server whenever the browser couldn't decode the file
+  if (
+    !activeThumbFile &&
+    (mainFile.mimetype.startsWith('video/') ||
+      (mainFile.mimetype.startsWith('image/') && (compatInfo.converted || mainFile.size >= 250 * 1024)))
+  ) {
+    onConvertingProgress?.(95, 'Generating thumbnail preview…');
+    const generated = await generateServerThumbnail(
+      mainFile.path,
+      mainFile.mimetype.startsWith('video/'),
+      path.dirname(mainFile.path)
+    );
+    if (generated) {
+      activeThumbFile = generated.file;
+    }
+  }
+
+  let mainStorageKey = `posts/${userId}/${mainFile.filename}`;
+  let thumbStorageKey = activeThumbFile ? `posts/${userId}/${activeThumbFile.filename}` : mainStorageKey;
+
+  // Compute SHA-256 checksum via stream (safe for multi-GB videos)
+  const checksum = await computeFileSha256(mainFile.path);
+
+  const storage = getStorageAdapter();
+  const isCloud = isCloudStorageBackend();
+
+  if (isCloud && storage.putObject) {
+    try {
+      const isLargeFile = mainFile.size > 15 * MB;
+      const fileBuf = isLargeFile && caps.backend === 'telegram' ? Buffer.alloc(0) : fs.readFileSync(mainFile.path);
+
+      const returnedMainKey = await storage.putObject(mainStorageKey, fileBuf, mainFile.mimetype, {
+        filePath: mainFile.path,
+        fileName: mainFile.originalname || mainFile.filename,
+        fileSize: mainFile.size,
+        onProgress: onCloudProgress,
+      });
+      if (typeof returnedMainKey === 'string' && returnedMainKey.length > 0) {
+        mainStorageKey = returnedMainKey;
+      }
+
+      const thumbIsImage = Boolean(activeThumbFile && activeThumbFile.mimetype.startsWith('image/'));
+      const shouldUploadThumb =
+        thumbIsImage &&
+        (caps.backend !== 'telegram' || mainFile.size >= 250 * 1024 || mainFile.mimetype.startsWith('video'));
+
+      if (activeThumbFile && shouldUploadThumb) {
+        const thumbBuf = fs.readFileSync(activeThumbFile.path);
+        const returnedThumbKey = await storage.putObject(thumbStorageKey, thumbBuf, activeThumbFile.mimetype, {
+          filePath: activeThumbFile.path,
+          fileName: activeThumbFile.originalname || activeThumbFile.filename,
+          fileSize: activeThumbFile.size,
+        });
+        if (typeof returnedThumbKey === 'string' && returnedThumbKey.length > 0) {
+          thumbStorageKey = returnedThumbKey;
+        }
+      } else {
+        thumbStorageKey = mainStorageKey;
+      }
+
+      if (isTelegramKey(mainStorageKey)) {
+        fs.unlink(mainFile.path, () => {});
+        if (activeThumbFile) fs.unlink(activeThumbFile.path, () => {});
+      }
+    } catch (cloudErr) {
+      if (caps.backend === 'telegram') {
+        fs.unlink(mainFile.path, () => {});
+        if (activeThumbFile) fs.unlink(activeThumbFile.path, () => {});
+        throw new Error(errMessage(cloudErr) || 'Failed to upload file to Telegram storage');
+      }
+      logger.error('⚠️ Cloud storage sync warning (file safely saved on disk):', errMessage(cloudErr));
+    }
+  }
+
+  const fileType = mainFile.mimetype.startsWith('video')
+    ? 'video'
+    : mainFile.mimetype.startsWith('audio')
+    ? 'audio'
+    : 'photo';
+
+  const width = compatInfo.width || widthHint || 1200;
+  const height = compatInfo.height || heightHint || 800;
+
+  return {
+    success: true,
+    storageKey: mainStorageKey,
+    thumbKey: thumbStorageKey,
+    fileType,
+    mimeType: mainFile.mimetype,
+    fileSize: mainFile.size,
+    width,
+    height,
+    checksum,
+    converted: compatInfo.converted,
+  };
+}
+
 const previewUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 50 * MB, files: 1 },
@@ -87,6 +223,273 @@ postsRouter.use(requireApproved);
 // Expose active storage capabilities (max file size, dual-lane status) for upload validation
 postsRouter.get('/storage-capabilities', (_req: AuthenticatedRequest, res) => {
   res.json(getStorageCapabilities());
+});
+
+// --- Resumable Chunked Upload Session Endpoints (mobile / screen-off / large video resilient) ---
+
+postsRouter.post('/upload-sessions', (req: AuthenticatedRequest, res) => {
+  try {
+    const userId = req.user!.id;
+    const { fileName, mimeType, fileSize, chunkSize, width, height } = req.body || {};
+
+    const cleanName = path.basename(String(fileName || '').trim());
+    const sizeNum = Math.floor(Number(fileSize));
+    if (!cleanName || !Number.isFinite(sizeNum) || sizeNum <= 0) {
+      return res.status(400).json({ error: 'Valid fileName and fileSize are required' });
+    }
+
+    const ext = path.extname(cleanName);
+    if (ext && !isAllowedMediaName(cleanName)) {
+      return res.status(415).json({ error: 'File type not allowed. Only photos, videos and audio are supported.' });
+    }
+
+    let resolvedMime = String(mimeType || '').trim().toLowerCase();
+    const byExt = mimeFromName(cleanName);
+    if (byExt && (!resolvedMime || resolvedMime === 'application/octet-stream' || !isAllowedUploadMime(resolvedMime))) {
+      resolvedMime = byExt;
+    }
+    if (!isAllowedUploadMime(resolvedMime)) {
+      return res.status(415).json({ error: 'File type not allowed. Only photos, videos and audio are supported.' });
+    }
+
+    const caps = getStorageCapabilities();
+    if (sizeNum > caps.maxFileSizeBytes) {
+      return res.status(413).json({
+        error: `File exceeds the active ${caps.maxFileSizeLabel} limit (${caps.mode}).`,
+      });
+    }
+
+    if (!checkUserStorageQuota(userId, sizeNum)) {
+      return res.status(413).json({ error: 'Storage quota reached for your account.' });
+    }
+
+    const session = uploadSessionManager.createSession({
+      userId,
+      fileName: cleanName,
+      mimeType: resolvedMime,
+      fileSize: sizeNum,
+      chunkSize: Number(chunkSize) || undefined,
+      width: Number(width) || undefined,
+      height: Number(height) || undefined,
+    });
+
+    res.status(201).json({
+      sessionId: session.id,
+      chunkSize: session.chunkSize,
+      totalChunks: session.totalChunks,
+      receivedChunks: session.receivedChunks,
+      receivedBytes: 0,
+      status: session.status,
+    });
+  } catch (err) {
+    logger.warn('Create upload session error:', errMessage(err) || err);
+    res.status(400).json({ error: errMessage(err) || 'Could not start upload session' });
+  }
+});
+
+postsRouter.get('/upload-sessions/:sessionId/status', (req: AuthenticatedRequest, res) => {
+  const session = uploadSessionManager.getSession(req.params.sessionId, req.user!.id);
+  if (!session) {
+    return res.status(404).json({ error: 'Upload session not found' });
+  }
+  res.json({
+    sessionId: session.id,
+    status: session.status,
+    stagePct: session.stagePct,
+    stageLabel: session.stageLabel,
+    receivedChunks: session.receivedChunks,
+    receivedBytes: uploadSessionManager.getReceivedBytes(session),
+    totalChunks: session.totalChunks,
+    fileSize: session.fileSize,
+    chunkSize: session.chunkSize,
+    result: session.result,
+    error: session.error,
+  });
+});
+
+postsRouter.put(
+  '/upload-sessions/:sessionId/chunks/:chunkIndex',
+  express.raw({ type: '*/*', limit: `${Math.ceil(MAX_CHUNK_SIZE / MB)}mb` }),
+  (req: AuthenticatedRequest, res) => {
+    try {
+      const chunkIndex = parseInt(String(req.params.chunkIndex || ''), 10);
+      if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
+        return res.status(400).json({ error: 'Invalid chunk index' });
+      }
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (buf.length === 0) {
+        return res.status(400).json({ error: 'Empty chunk payload' });
+      }
+
+      const session = uploadSessionManager.writeChunkBuffer(
+        req.params.sessionId,
+        req.user!.id,
+        chunkIndex,
+        buf
+      );
+
+      res.json({
+        sessionId: session.id,
+        chunkIndex,
+        receivedChunks: session.receivedChunks,
+        receivedBytes: uploadSessionManager.getReceivedBytes(session),
+        totalChunks: session.totalChunks,
+      });
+    } catch (err) {
+      const msg = errMessage(err) || 'Chunk upload failed';
+      const status = msg.includes('not found') ? 404 : 400;
+      res.status(status).json({ error: msg });
+    }
+  }
+);
+
+postsRouter.post(
+  '/upload-sessions/:sessionId/thumb',
+  express.raw({ type: '*/*', limit: '5mb' }),
+  (req: AuthenticatedRequest, res) => {
+    try {
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (buf.length === 0) {
+        return res.status(400).json({ error: 'Empty thumbnail payload' });
+      }
+      const extHint = typeof req.query.ext === 'string' ? req.query.ext : '.jpg';
+      uploadSessionManager.writeThumbBuffer(req.params.sessionId, req.user!.id, buf, `thumb${extHint}`);
+      res.json({ success: true });
+    } catch (err) {
+      const msg = errMessage(err) || 'Thumbnail upload failed';
+      const status = msg.includes('not found') ? 404 : 400;
+      res.status(status).json({ error: msg });
+    }
+  }
+);
+
+postsRouter.post('/upload-sessions/:sessionId/complete', (req: AuthenticatedRequest, res) => {
+  const userId = req.user!.id;
+  const session = uploadSessionManager.getSession(req.params.sessionId, userId);
+  if (!session) {
+    return res.status(404).json({ error: 'Upload session not found' });
+  }
+
+  if (session.status === 'done' && session.result) {
+    return res.json({
+      sessionId: session.id,
+      status: 'done',
+      stagePct: 100,
+      result: session.result,
+    });
+  }
+
+  if (session.status === 'assembling' || session.status === 'converting' || session.status === 'cloud') {
+    return res.status(202).json({
+      sessionId: session.id,
+      status: session.status,
+      stagePct: session.stagePct,
+      stageLabel: session.stageLabel,
+    });
+  }
+
+  const missing = uploadSessionManager.getMissingChunks(session);
+  if (missing.length > 0) {
+    return res.status(409).json({
+      error: `Upload incomplete (${missing.length} chunk(s) missing)`,
+      missingChunks: missing,
+      receivedChunks: session.receivedChunks,
+    });
+  }
+
+  uploadSessionManager.updateProgress(session.id, 'assembling', 5, 'Assembling file…');
+
+  // Run assembly, media conversion, and cloud storage upload asynchronously on the server
+  // so turning off the phone screen or hitting a reverse-proxy timeout can never abort completion.
+  uploadSessionManager.startFinalization(session.id, async () => {
+    const userDir = path.join(uploadsBaseDir, 'posts', userId);
+    if (!fs.existsSync(userDir)) {
+      fs.mkdirSync(userDir, { recursive: true });
+    }
+    const ext = safeExtension(session.fileName, '.bin');
+    const filename = `${Date.now()}_${crypto.randomUUID()}${ext}`;
+    const assembledPath = path.join(userDir, filename);
+
+    let thumbFile: UploadedFile | undefined;
+    try {
+      const { size } = await uploadSessionManager.assembleToFile(
+        session.id,
+        userId,
+        assembledPath,
+        (pct) => uploadSessionManager.updateProgress(session.id, 'assembling', pct, 'Assembling file…')
+      );
+
+      const caps = getStorageCapabilities();
+      if (size > caps.maxFileSizeBytes) {
+        fs.unlink(assembledPath, () => {});
+        throw new Error(`File exceeds the active ${caps.maxFileSizeLabel} limit (${caps.mode}).`);
+      }
+      if (!checkUserStorageQuota(userId, size)) {
+        fs.unlink(assembledPath, () => {});
+        throw new Error('Storage quota reached for your account.');
+      }
+
+      if (session.hasThumb) {
+        const srcThumb = uploadSessionManager.getThumbPath(session.id, session.thumbExt || '.jpg');
+        if (fs.existsSync(srcThumb)) {
+          const thumbExt = safeExtension(`thumb${session.thumbExt || '.jpg'}`, '.jpg');
+          const thumbFilename = `${Date.now()}_${crypto.randomUUID()}_thumb${thumbExt}`;
+          const destThumb = path.join(userDir, thumbFilename);
+          fs.copyFileSync(srcThumb, destThumb);
+          fs.rm(srcThumb, { force: true }, () => {});
+          thumbFile = {
+            path: destThumb,
+            filename: thumbFilename,
+            originalname: thumbFilename,
+            mimetype: mimeFromName(thumbFilename) || 'image/jpeg',
+            size: fs.statSync(destThumb).size,
+          };
+        }
+      }
+
+      const mainFile: UploadedFile = {
+        path: assembledPath,
+        filename,
+        originalname: session.fileName,
+        mimetype: session.mimeType,
+        size,
+      };
+
+      const result = await finalizeUploadedMediaFile({
+        userId,
+        mainFile,
+        thumbFile,
+        widthHint: session.width,
+        heightHint: session.height,
+        onConvertingProgress: (pct, label) =>
+          uploadSessionManager.updateProgress(session.id, 'converting', pct, label),
+        onCloudProgress: (pct) =>
+          uploadSessionManager.updateProgress(session.id, 'cloud', pct, 'Saving to storage…'),
+      });
+
+      uploadSessionManager.markDone(session.id, result);
+    } catch (err) {
+      logger.error('Async upload session finalization error:', err);
+      fs.unlink(assembledPath, () => {});
+      if (thumbFile) fs.unlink(thumbFile.path, () => {});
+      uploadSessionManager.markError(session.id, errMessage(err) || 'File processing failed');
+    }
+  });
+
+  return res.status(202).json({
+    sessionId: session.id,
+    status: 'assembling',
+    stagePct: 5,
+    stageLabel: 'Assembling file…',
+  });
+});
+
+postsRouter.delete('/upload-sessions/:sessionId', (req: AuthenticatedRequest, res) => {
+  const deleted = uploadSessionManager.deleteSession(req.params.sessionId, req.user!.id);
+  if (!deleted) {
+    return res.status(404).json({ error: 'Upload session not found' });
+  }
+  res.json({ success: true });
 });
 
 // Convert a non-web photo (HEIC, HEIF, TIFF, RAW, BMP, PSD…) into a small JPEG preview for the upload queue
@@ -160,16 +563,10 @@ postsRouter.post(
         return res.status(400).json({ error: 'No valid file received. Only photos, videos and audio are allowed.' });
       }
 
-      if (USER_QUOTA_BYTES > 0) {
-        const used = queryOne<{ total: number }>(
-          'SELECT COALESCE(SUM(pf.file_size), 0) AS total FROM post_files pf JOIN posts p ON p.id = pf.post_id WHERE p.owner_id = ?',
-          [req.user!.id]
-        );
-        if ((used?.total || 0) + mainFile.size > USER_QUOTA_BYTES) {
-          fs.unlink(mainFile.path, () => {});
-          if (thumbFile) fs.unlink(thumbFile.path, () => {});
-          return res.status(413).json({ error: 'Storage quota reached for your account.' });
-        }
+      if (!checkUserStorageQuota(req.user!.id, mainFile.size)) {
+        fs.unlink(mainFile.path, () => {});
+        if (thumbFile) fs.unlink(thumbFile.path, () => {});
+        return res.status(413).json({ error: 'Storage quota reached for your account.' });
       }
 
       const caps = getStorageCapabilities();
@@ -181,121 +578,18 @@ postsRouter.post(
         });
       }
 
-      // Convert formats browsers can't play/show (HEIC, HEIF, TIFF, RAW, MKV, AVI, HEVC .mov, AMR…) into JPEG / MP4 / MP3
-      // and stream live conversion progress over SSE so users see a conversion progress bar.
-      const compatInfo = await makeWebCompatible(mainFile, {
-        onProgress: (pct, label) => emitStageProgress(uploadId, 'converting', pct, label),
+      const result = await finalizeUploadedMediaFile({
+        userId: req.user!.id,
+        mainFile,
+        thumbFile,
+        widthHint: parseInt(req.body.width, 10) || 1200,
+        heightHint: parseInt(req.body.height, 10) || 800,
+        onConvertingProgress: (pct, label) => emitStageProgress(uploadId, 'converting', pct, label),
+        onCloudProgress: (pct) => emitUploadProgress(uploadId, pct),
       });
-
-      let activeThumbFile: UploadedFile | undefined = thumbFile;
-      if (activeThumbFile) {
-        await makeWebCompatible(activeThumbFile);
-      }
-
-      // Generate a real JPEG thumbnail on the server whenever the browser couldn't decode the file
-      // (e.g., HEIC/TIFF/RAW photo or HEVC/MKV/AVI video)
-      if (
-        !activeThumbFile &&
-        (mainFile.mimetype.startsWith('video/') ||
-          (mainFile.mimetype.startsWith('image/') && (compatInfo.converted || mainFile.size >= 250 * 1024)))
-      ) {
-        emitStageProgress(uploadId, 'converting', 95, 'Generating thumbnail preview…');
-        const generated = await generateServerThumbnail(
-          mainFile.path,
-          mainFile.mimetype.startsWith('video/'),
-          path.dirname(mainFile.path)
-        );
-        if (generated) {
-          activeThumbFile = generated.file;
-        }
-      }
-
-      const userId = req.user!.id;
-      let mainStorageKey = `posts/${userId}/${mainFile.filename}`;
-      let thumbStorageKey = activeThumbFile ? `posts/${userId}/${activeThumbFile.filename}` : mainStorageKey;
-
-      // Compute SHA-256 checksum via stream (safe for multi-GB videos)
-      const checksum = await computeFileSha256(mainFile.path);
-
-      // Sync uploaded media to active cloud backend (Telegram Dual-Lane or Backblaze B2 / S3)
-      const storage = getStorageAdapter();
-      const isCloud = isCloudStorageBackend();
-
-      if (isCloud && storage.putObject) {
-        try {
-          // For Telegram MTProto large files (>15 MB), pass disk path directly to avoid loading GBs into RAM
-          const isLargeFile = mainFile.size > 15 * MB;
-          const fileBuf = isLargeFile && caps.backend === 'telegram' ? Buffer.alloc(0) : fs.readFileSync(mainFile.path);
-
-          const returnedMainKey = await storage.putObject(mainStorageKey, fileBuf, mainFile.mimetype, {
-            filePath: mainFile.path,
-            fileName: mainFile.originalname || mainFile.filename,
-            fileSize: mainFile.size,
-            onProgress: (pct) => emitUploadProgress(uploadId, pct),
-          });
-          if (typeof returnedMainKey === 'string' && returnedMainKey.length > 0) {
-            mainStorageKey = returnedMainKey;
-          }
-
-          // Smart thumbnail handling: only upload real image thumbnails (never re-upload a whole video as its own thumb),
-          // and skip redundant Telegram thumbnail upload for already-small photos (<250 KB)
-          const thumbIsImage = Boolean(activeThumbFile && activeThumbFile.mimetype.startsWith('image/'));
-          const shouldUploadThumb =
-            thumbIsImage &&
-            (caps.backend !== 'telegram' || mainFile.size >= 250 * 1024 || mainFile.mimetype.startsWith('video'));
-
-          if (activeThumbFile && shouldUploadThumb) {
-            const thumbBuf = fs.readFileSync(activeThumbFile.path);
-            const returnedThumbKey = await storage.putObject(thumbStorageKey, thumbBuf, activeThumbFile.mimetype, {
-              filePath: activeThumbFile.path,
-              fileName: activeThumbFile.originalname || activeThumbFile.filename,
-              fileSize: activeThumbFile.size,
-            });
-            if (typeof returnedThumbKey === 'string' && returnedThumbKey.length > 0) {
-              thumbStorageKey = returnedThumbKey;
-            }
-          } else {
-            thumbStorageKey = mainStorageKey;
-          }
-
-          // Clean up temporary multer files once safely stored in Telegram (small images are cached in tg-cache)
-          if (isTelegramKey(mainStorageKey)) {
-            fs.unlink(mainFile.path, () => {});
-            if (activeThumbFile) fs.unlink(activeThumbFile.path, () => {});
-          }
-        } catch (cloudErr) {
-          if (caps.backend === 'telegram') {
-            fs.unlink(mainFile.path, () => {});
-            if (activeThumbFile) fs.unlink(activeThumbFile.path, () => {});
-            throw new Error(errMessage(cloudErr) || 'Failed to upload file to Telegram storage');
-          }
-          logger.error('⚠️ Cloud storage sync warning (file safely saved on disk):', errMessage(cloudErr));
-        }
-      }
 
       emitUploadDone(uploadId);
-
-      const fileType = mainFile.mimetype.startsWith('video')
-        ? 'video'
-        : mainFile.mimetype.startsWith('audio')
-        ? 'audio'
-        : 'photo';
-
-      const width = compatInfo.width || parseInt(req.body.width, 10) || 1200;
-      const height = compatInfo.height || parseInt(req.body.height, 10) || 800;
-
-      res.json({
-        success: true,
-        storageKey: mainStorageKey,
-        thumbKey: thumbStorageKey,
-        fileType,
-        mimeType: mainFile.mimetype,
-        fileSize: mainFile.size,
-        width,
-        height,
-        checksum,
-        converted: compatInfo.converted,
-      });
+      res.json(result);
     } catch (err) {
       if (uploadId) uploadProgressClients.delete(uploadId);
       logger.error('File upload error:', err);

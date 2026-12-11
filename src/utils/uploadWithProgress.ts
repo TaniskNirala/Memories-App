@@ -1,5 +1,17 @@
 import { apiFetch } from '../context/AuthContext.tsx';
-import { createUploadAbortError } from './uploadQueue.ts';
+import { createUploadAbortError, isUploadAbortError } from './uploadQueue.ts';
+import {
+  clearSavedSessionId,
+  getFileFingerprint,
+  loadSavedSessionId,
+  runResumableChunkedUpload,
+  saveSessionId,
+  UploadHttpError,
+  UploadStallError,
+  type FileLike,
+  type ResumableUploadTransport,
+  type UploadSessionStatusResponse,
+} from './resumableUpload.ts';
 
 export interface StorageCapabilitiesResponse {
   backend: 'telegram' | 's3' | 'local';
@@ -35,12 +47,355 @@ export async function fetchStorageCapabilities(): Promise<StorageCapabilitiesRes
   return null;
 }
 
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createUploadAbortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createUploadAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function waitForBrowserResume(signal?: AbortSignal, maxWaitMs = 60_000): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createUploadAbortError());
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', checkReady);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', checkReady);
+        window.removeEventListener('focus', checkReady);
+      }
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(createUploadAbortError());
+    };
+    const checkReady = () => {
+      const visible = typeof document === 'undefined' || document.visibilityState === 'visible';
+      const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+      if (visible && online) {
+        done();
+      }
+    };
+
+    const timer = setTimeout(done, maxWaitMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', checkReady);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', checkReady);
+      window.addEventListener('focus', checkReady);
+    }
+    // Small tick in case browser already recovered
+    setTimeout(checkReady, 300);
+  });
+}
+
 /**
- * Multi-Phase Upload & Conversion Runner:
- * - Phase 1 (0–35%): Browser -> Nest Server transfer via XMLHttpRequest upload progress
- * - Phase 2 (35–75%): Server-side format conversion (HEIC/TIFF/RAW/HEVC/MKV/AVI/AMR…) via live SSE `stage` events
- * - Phase 3 (75–100%): Storage write / Telegram MTProto / Bot API sync via SSE
- * Supports live cancellation via `signal?: AbortSignal` (`xhr.abort()` + SSE cleanup).
+ * Browser XHR transport with a per-chunk stall watchdog:
+ * If zero bytes move for `stallTimeoutMs` (default 22s), aborts the hung socket and throws
+ * `UploadStallError` so the resumable engine immediately reconnects on a fresh TCP stream.
+ */
+function putBinaryWithStallWatchdog(
+  url: string,
+  blob: Blob,
+  options: {
+    signal?: AbortSignal;
+    stallTimeoutMs: number;
+    onProgress?: (loadedBytes: number) => void;
+  }
+): Promise<any> {
+  const { signal, stallTimeoutMs, onProgress } = options;
+  if (signal?.aborted) return Promise.reject(createUploadAbortError());
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+    let lastActivity = Date.now();
+    let lastLoaded = 0;
+
+    const cleanup = () => {
+      clearInterval(watchdog);
+      signal?.removeEventListener('abort', onExternalAbort);
+    };
+
+    const finishResolve = (val: any) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onExternalAbort = () => {
+      try {
+        xhr.abort();
+      } catch {}
+      finishReject(createUploadAbortError());
+    };
+
+    // Stall watchdog catches half-open TCP sockets & stuck 1% mobile uploads
+    const watchdog = setInterval(() => {
+      if (settled) return;
+      if (Date.now() - lastActivity >= stallTimeoutMs) {
+        try {
+          xhr.abort();
+        } catch {}
+        finishReject(new UploadStallError('Connection stalled — retrying chunk…'));
+      }
+    }, 3_000);
+
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    xhr.open('PUT', url);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+    xhr.upload.onprogress = (e) => {
+      if (settled) return;
+      if (e.loaded > lastLoaded) {
+        lastLoaded = e.loaded;
+        lastActivity = Date.now();
+      }
+      onProgress?.(e.loaded);
+    };
+
+    xhr.upload.onload = () => {
+      lastActivity = Date.now();
+    };
+
+    xhr.onload = () => {
+      if (signal?.aborted) {
+        finishReject(createUploadAbortError());
+        return;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          finishResolve(xhr.responseText ? JSON.parse(xhr.responseText) : {});
+        } catch {
+          finishResolve({});
+        }
+      } else {
+        let msg = `Upload failed (${xhr.status})`;
+        try {
+          const j = JSON.parse(xhr.responseText);
+          if (j?.error) msg = j.error;
+        } catch {}
+        finishReject(new UploadHttpError(msg, xhr.status));
+      }
+    };
+
+    xhr.onabort = () => {
+      if (signal?.aborted) {
+        finishReject(createUploadAbortError());
+      } else {
+        finishReject(new UploadStallError('Chunk upload interrupted'));
+      }
+    };
+
+    xhr.onerror = () => {
+      if (signal?.aborted) {
+        finishReject(createUploadAbortError());
+      } else {
+        finishReject(new UploadHttpError('Network error during chunk upload', 0, true));
+      }
+    };
+
+    xhr.send(blob);
+  });
+}
+
+function createBrowserResumableTransport(): ResumableUploadTransport {
+  return {
+    async createSession(params) {
+      const res = await apiFetch(
+        '/api/posts/upload-sessions',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileName: params.fileName,
+            mimeType: params.mimeType,
+            fileSize: params.fileSize,
+            chunkSize: params.chunkSize,
+            width: params.width,
+            height: params.height,
+          }),
+          signal: params.signal,
+        },
+        0
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new UploadHttpError(data.error || `Failed to start upload (${res.status})`, res.status);
+      }
+      return data;
+    },
+
+    async getStatus(sessionId, signal) {
+      const res = await apiFetch(
+        `/api/posts/upload-sessions/${encodeURIComponent(sessionId)}/status`,
+        { method: 'GET', signal },
+        0
+      );
+      if (res.status === 404) return null;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new UploadHttpError(data.error || `Status check failed (${res.status})`, res.status);
+      }
+      return data as UploadSessionStatusResponse;
+    },
+
+    async uploadChunk({ sessionId, chunkIndex, blob, signal, stallTimeoutMs, onChunkProgress }) {
+      const url = `/api/posts/upload-sessions/${encodeURIComponent(sessionId)}/chunks/${chunkIndex}`;
+      return putBinaryWithStallWatchdog(url, blob, {
+        signal,
+        stallTimeoutMs,
+        onProgress: onChunkProgress,
+      });
+    },
+
+    async uploadThumb({ sessionId, thumbBlob, signal }) {
+      const ext = thumbBlob.type === 'image/png' ? '.png' : thumbBlob.type === 'image/webp' ? '.webp' : '.jpg';
+      const res = await apiFetch(
+        `/api/posts/upload-sessions/${encodeURIComponent(sessionId)}/thumb?ext=${encodeURIComponent(ext)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: thumbBlob,
+          signal,
+        },
+        0
+      );
+      if (!res.ok && res.status !== 404) {
+        throw new UploadHttpError(`Thumbnail upload failed (${res.status})`, res.status);
+      }
+    },
+
+    async completeSession(sessionId, signal) {
+      const res = await apiFetch(
+        `/api/posts/upload-sessions/${encodeURIComponent(sessionId)}/complete`,
+        { method: 'POST', signal },
+        0
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new UploadHttpError(data.error || `Finalization failed (${res.status})`, res.status);
+      }
+      return data;
+    },
+
+    isDocumentHidden() {
+      return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    },
+
+    isOnline() {
+      return typeof navigator === 'undefined' || navigator.onLine !== false;
+    },
+
+    waitForForegroundOrOnline: waitForBrowserResume,
+    sleep: sleepAbortable,
+    now: () => Date.now(),
+  };
+}
+
+/**
+ * Resumable parallel-chunk upload entry point used for all photos, videos, and audio.
+ * - Survives screen lock, app switching, and flaky mobile networks with automatic pause & resume
+ * - Detects stalled sockets so uploads never freeze at 1%
+ * - Streams large videos in parallel chunks + async background server conversion/storage
+ * - Persists session ID by file fingerprint so manual Retry picks up from the last received chunk
+ */
+export async function uploadResumableMedia(
+  file: Blob,
+  options: {
+    fileName: string;
+    mimeType?: string;
+    lastModified?: number;
+    thumbBlob?: Blob;
+    width?: number;
+    height?: number;
+    expectConversion?: boolean;
+    onProgress?: (pct: number, phase: UploadProgressPhase, info?: UploadProgressInfo) => void;
+    signal?: AbortSignal;
+  }
+): Promise<any> {
+  const {
+    fileName,
+    mimeType,
+    lastModified,
+    thumbBlob,
+    width,
+    height,
+    expectConversion = false,
+    onProgress,
+    signal,
+  } = options;
+
+  const fileLike: FileLike = {
+    name: fileName,
+    size: file.size,
+    type: mimeType || file.type || 'application/octet-stream',
+    lastModified: lastModified ?? ((file as File).lastModified || 0),
+    slice: (start, end) => file.slice(start, end),
+  };
+
+  const fingerprint = getFileFingerprint(fileLike);
+  const savedSessionId = loadSavedSessionId(fingerprint);
+  const transport = createBrowserResumableTransport();
+
+  try {
+    const result = await runResumableChunkedUpload(fileLike, transport, {
+      thumbBlob,
+      width,
+      height,
+      expectConversion,
+      existingSessionId: savedSessionId,
+      onSessionId: (sid) => saveSessionId(fingerprint, sid),
+      onProgress,
+      signal,
+    });
+    clearSavedSessionId(fingerprint);
+    return result;
+  } catch (err) {
+    if (isUploadAbortError(err)) {
+      // Keep savedSessionId on cancel so tapping Retry immediately resumes from uploaded chunks!
+      throw err;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Legacy FormData upload wrapper (kept for backwards compatibility; now routes through
+ * `uploadResumableMedia` whenever a File/Blob is present in FormData so every caller
+ * automatically gets chunked resume, stall recovery, and background finalization).
  */
 export async function uploadFileWithProgress(
   formData: FormData,
@@ -51,208 +406,25 @@ export async function uploadFileWithProgress(
     signal?: AbortSignal;
   } = {}
 ): Promise<any> {
-  const { onProgress, useTwoPhaseSse = true, expectConversion = false, signal } = options;
+  const fileEntry = formData.get('file');
+  if (fileEntry instanceof Blob) {
+    const thumbEntry = formData.get('thumb');
+    const widthVal = parseInt(String(formData.get('width') || ''), 10) || undefined;
+    const heightVal = parseInt(String(formData.get('height') || ''), 10) || undefined;
+    const fileName = (fileEntry as File).name || 'upload.bin';
 
-  if (signal?.aborted) {
-    throw createUploadAbortError();
-  }
-
-  const uploadId = useTwoPhaseSse
-    ? `${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`
-    : null;
-
-  const sseAbort = new AbortController();
-
-  // Open authenticated SSE progress listener before sending upload so conversion & cloud events are never missed
-  if (uploadId && onProgress) {
-    (async () => {
-      try {
-        const sseRes = await apiFetch(
-          `/api/posts/upload-progress/${uploadId}`,
-          { signal: sseAbort.signal },
-          0
-        );
-        if (!sseRes.ok || !sseRes.body) return;
-
-        const reader = sseRes.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let currentEvent = 'message';
-
-        while (true) {
-          if (signal?.aborted) break;
-          const { done, value } = await reader.read();
-          if (done || signal?.aborted) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-          for (const rawLine of lines) {
-            if (signal?.aborted) break;
-            const line = rawLine.trim();
-            if (!line) {
-              currentEvent = 'message';
-              continue;
-            }
-            if (line.startsWith('event:')) {
-              currentEvent = line.slice(6).trim();
-              continue;
-            }
-            if (line.startsWith('data:')) {
-              const payload = line.slice(5).trim();
-              if (currentEvent === 'stage') {
-                try {
-                  const evt = JSON.parse(payload) as { stage?: string; pct?: number; label?: string };
-                  const stagePct = typeof evt.pct === 'number' ? evt.pct : 0;
-                  if (evt.stage === 'converting') {
-                    const overall = 35 + Math.round(stagePct * 0.4);
-                    onProgress(Math.min(75, overall), 'converting', {
-                      pct: Math.min(75, overall),
-                      phase: 'converting',
-                      stagePct,
-                      label: evt.label || 'Converting file for web…',
-                    });
-                  } else if (evt.stage === 'cloud') {
-                    const overall = 75 + Math.round(stagePct * 0.24);
-                    onProgress(Math.min(99, overall), 'cloud', {
-                      pct: Math.min(99, overall),
-                      phase: 'cloud',
-                      stagePct,
-                      label: evt.label || 'Saving to storage…',
-                    });
-                  }
-                } catch {
-                  // ignore malformed SSE JSON
-                }
-              } else if (currentEvent === 'message') {
-                const tgPct = parseInt(payload, 10);
-                if (!Number.isNaN(tgPct)) {
-                  const overall = 75 + Math.round(tgPct * 0.24);
-                  onProgress(Math.min(99, overall), 'cloud', {
-                    pct: Math.min(99, overall),
-                    phase: 'cloud',
-                    stagePct: tgPct,
-                    label: 'Saving to storage…',
-                  });
-                }
-              }
-            }
-          }
-        }
-      } catch {
-        // Stream aborted cleanly on completion or cancellation
-      }
-    })();
-  }
-
-  let onExternalAbort: (() => void) | null = null;
-  try {
-    const url = uploadId ? `/api/posts/upload-file?uploadId=${encodeURIComponent(uploadId)}` : '/api/posts/upload-file';
-
-    const data = await new Promise<any>((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(createUploadAbortError());
-        return;
-      }
-
-      const xhr = new XMLHttpRequest();
-      let settled = false;
-
-      const finishResolve = (val: any) => {
-        if (settled) return;
-        settled = true;
-        resolve(val);
-      };
-      const finishReject = (err: Error) => {
-        if (settled) return;
-        settled = true;
-        reject(err);
-      };
-
-      onExternalAbort = () => {
-        sseAbort.abort();
-        try {
-          xhr.abort();
-        } catch {
-          // ignore if already finished
-        }
-        finishReject(createUploadAbortError());
-      };
-
-      if (signal) {
-        signal.addEventListener('abort', onExternalAbort, { once: true });
-      }
-
-      xhr.open('POST', url);
-      xhr.withCredentials = true;
-
-      if (onProgress) {
-        const uploadWeight = useTwoPhaseSse ? 35 : 90;
-        xhr.upload.onprogress = (e) => {
-          if (signal?.aborted) return;
-          if (e.lengthComputable && e.total > 0) {
-            const pct = Math.round((e.loaded / e.total) * uploadWeight);
-            const clamped = Math.min(uploadWeight, pct);
-            onProgress(clamped, 'server', {
-              pct: clamped,
-              phase: 'server',
-              stagePct: Math.round((e.loaded / e.total) * 100),
-              label: 'Uploading file…',
-            });
-          }
-        };
-        xhr.upload.onload = () => {
-          if (signal?.aborted) return;
-          if (expectConversion) {
-            onProgress(36, 'converting', {
-              pct: 36,
-              phase: 'converting',
-              stagePct: 5,
-              label: 'Converting file for web…',
-            });
-          }
-        };
-      }
-
-      xhr.onload = () => {
-        if (signal?.aborted) {
-          finishReject(createUploadAbortError());
-          return;
-        }
-        if (xhr.status >= 200 && xhr.status < 300) {
-          if (onProgress) {
-            onProgress(100, 'cloud', { pct: 100, phase: 'cloud', stagePct: 100, label: 'Done' });
-          }
-          try {
-            finishResolve(JSON.parse(xhr.responseText));
-          } catch {
-            finishReject(new Error('Invalid JSON response from upload server'));
-          }
-        } else {
-          try {
-            const errJson = JSON.parse(xhr.responseText);
-            finishReject(new Error(errJson.error || `Upload failed (${xhr.status})`));
-          } catch {
-            finishReject(new Error(`Upload failed (${xhr.status})`));
-          }
-        }
-      };
-
-      xhr.onabort = () => finishReject(createUploadAbortError());
-      xhr.onerror = () => {
-        if (signal?.aborted) {
-          finishReject(createUploadAbortError());
-        } else {
-          finishReject(new Error('Network error during file upload'));
-        }
-      };
-      xhr.send(formData);
+    return uploadResumableMedia(fileEntry, {
+      fileName,
+      mimeType: fileEntry.type || 'application/octet-stream',
+      lastModified: (fileEntry as File).lastModified,
+      thumbBlob: thumbEntry instanceof Blob ? thumbEntry : undefined,
+      width: widthVal,
+      height: heightVal,
+      expectConversion: options.expectConversion,
+      onProgress: options.onProgress,
+      signal: options.signal,
     });
-
-    return data;
-  } finally {
-    if (signal && onExternalAbort) {
-      signal.removeEventListener('abort', onExternalAbort);
-    }
-    sseAbort.abort();
   }
+
+  throw new Error('No valid file provided for upload');
 }

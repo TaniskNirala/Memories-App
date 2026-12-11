@@ -29,7 +29,18 @@ import exifr from 'exifr';
 import { Group } from '../types/index.ts';
 import { apiFetch } from '../context/AuthContext.tsx';
 import { PhotoEditorModal, PhotoEditorResult } from './PhotoEditorModal.tsx';
-import { fetchStorageCapabilities, uploadFileWithProgress, StorageCapabilitiesResponse } from '../utils/uploadWithProgress.ts';
+import {
+  fetchStorageCapabilities,
+  uploadResumableMedia,
+  StorageCapabilitiesResponse,
+} from '../utils/uploadWithProgress.ts';
+import {
+  acquireUploadWakeLock,
+  clearSavedCompletedMeta,
+  getFileFingerprint,
+  loadSavedCompletedMeta,
+  saveCompletedMeta,
+} from '../utils/resumableUpload.ts';
 import {
   collectCompletedFiles,
   getQueueStats,
@@ -122,6 +133,13 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       });
     }
   }, [isOpen, selectedGroupId]);
+
+  // Keep mobile screen awake while uploads are active so screen-lock doesn't interrupt transfers
+  useEffect(() => {
+    if (!isProcessing) return;
+    const lock = acquireUploadWakeLock();
+    return () => lock.release();
+  }, [isProcessing]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragCounterRef = useRef(0);
@@ -320,12 +338,18 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
     const newFiles: QueuedFile[] = validFiles.map((f) => {
       const serverPreview = needsServerPreview(f);
+      const cachedMeta = loadSavedCompletedMeta(getFileFingerprint(f));
       return {
         id: crypto.randomUUID(),
         file: f,
         previewUrl: serverPreview ? '' : URL.createObjectURL(f),
-        status: 'pending' as const,
-        progress: 0,
+        status: cachedMeta ? ('done' as const) : ('pending' as const),
+        progress: cachedMeta ? 100 : 0,
+        mainStorageKey: cachedMeta?.storageKey,
+        thumbStorageKey: cachedMeta?.thumbKey,
+        uploadedMeta: cachedMeta || undefined,
+        width: cachedMeta?.width,
+        height: cachedMeta?.height,
         needsConversion: willNeedServerConversion(f),
         previewPending: serverPreview,
         hasImagePreview: f.type.startsWith('image/') && !serverPreview,
@@ -589,6 +613,13 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         }
       }
 
+      // Clear completed-upload recovery cache for published files
+      sourceQueue.forEach((item) => {
+        if (item.status === 'done') {
+          clearSavedCompletedMeta(getFileFingerprint(item.file));
+        }
+      });
+
       resetForm();
       onUploadSuccess();
       onClose();
@@ -640,51 +671,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     try {
       const idsToProcess = nextQueue.filter((it) => targetIds.has(it.id)).map((it) => it.id);
 
-      // 1. Process / resize only targeted items that haven't been prepared yet
-      for (const id of idsToProcess) {
-        if (batchCanceledRef.current) break;
-        const current = queueRef.current.find((q) => q.id === id);
-        if (!current || current.status !== 'pending') continue;
-        if (current.mainBlob) continue;
-
-        updateItem(id, { status: 'resizing', progress: 0, error: undefined });
-
-        try {
-          if (current.file.type.startsWith('image/')) {
-            const { mainBlob, thumbBlob, width, height } = await resizeImage(current.file);
-            if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
-              updateItem(id, { mainBlob, thumbBlob, width, height });
-            }
-          } else if (current.file.type.startsWith('video/')) {
-            let thumbBlob = current.thumbBlob;
-            let width = current.width;
-            let height = current.height;
-            if (!thumbBlob) {
-              const extracted = await extractVideoThumbnail(current.file);
-              if (extracted) {
-                thumbBlob = extracted.thumbBlob;
-                width = extracted.width;
-                height = extracted.height;
-              }
-            }
-            if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
-              updateItem(id, { mainBlob: current.file, thumbBlob, width, height });
-            }
-          } else {
-            updateItem(id, { mainBlob: current.file, thumbBlob: undefined });
-          }
-        } catch {
-          if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
-            updateItem(id, {
-              mainBlob: current.file,
-              thumbBlob: current.file.type.startsWith('image/') ? current.thumbBlob : undefined,
-            });
-          }
-        }
-      }
-
+      // Prepare & upload per worker so file #1 starts transferring immediately instead of waiting on all thumbnails/resizes
       if (!batchCanceledRef.current) {
-        // 2. Direct upload via FormData to /api/posts/upload-file with per-item AbortController
         const concurrency = 2;
         let currentIndex = 0;
 
@@ -692,13 +680,53 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           while (currentIndex < idsToProcess.length) {
             if (batchCanceledRef.current) break;
             const id = idsToProcess[currentIndex++];
-            const item = queueRef.current.find((q) => q.id === id);
+            let item = queueRef.current.find((q) => q.id === id);
             if (!item || item.status === 'done' || item.status === 'canceled') continue;
+
+            // 1. Prepare / resize on demand right before uploading this item
+            if (!item.mainBlob) {
+              updateItem(id, { status: 'resizing', progress: 0, error: undefined, stageLabel: 'Preparing file…' });
+              try {
+                if (item.file.type.startsWith('image/')) {
+                  const { mainBlob, thumbBlob, width, height } = await resizeImage(item.file);
+                  if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
+                    updateItem(id, { mainBlob, thumbBlob, width, height });
+                  }
+                } else if (item.file.type.startsWith('video/')) {
+                  let thumbBlob = item.thumbBlob;
+                  let width = item.width;
+                  let height = item.height;
+                  if (!thumbBlob) {
+                    const extracted = await extractVideoThumbnail(item.file);
+                    if (extracted) {
+                      thumbBlob = extracted.thumbBlob;
+                      width = extracted.width;
+                      height = extracted.height;
+                    }
+                  }
+                  if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
+                    updateItem(id, { mainBlob: item.file, thumbBlob, width, height });
+                  }
+                } else {
+                  updateItem(id, { mainBlob: item.file, thumbBlob: undefined });
+                }
+              } catch {
+                if (!batchCanceledRef.current && queueRef.current.find((q) => q.id === id)?.status === 'resizing') {
+                  updateItem(id, {
+                    mainBlob: item.file,
+                    thumbBlob: item.file.type.startsWith('image/') ? item.thumbBlob : undefined,
+                  });
+                }
+              }
+            }
+
+            item = queueRef.current.find((q) => q.id === id);
+            if (!item || item.status === 'done' || item.status === 'canceled' || batchCanceledRef.current) continue;
 
             const controller = new AbortController();
             controllersRef.current.set(id, controller);
 
-            updateItem(id, { status: 'uploading', progress: 1, error: undefined, stageLabel: 'Uploading file…' });
+            updateItem(id, { status: 'uploading', progress: 1, error: undefined, stageLabel: 'Starting upload…' });
 
             try {
               const payloadBlob = item.mainBlob || item.file;
@@ -706,17 +734,13 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 throw new Error(`Exceeds ${storageCaps.maxFileSizeLabel} limit`);
               }
 
-              const formData = new FormData();
-              formData.append('file', payloadBlob, item.file.name);
-              if (item.thumbBlob && item.thumbBlob.type.startsWith('image/')) {
-                const baseName = item.file.name.replace(/\.[^.]+$/, '');
-                formData.append('thumb', item.thumbBlob, `thumb_${baseName}.jpg`);
-              }
-              formData.append('width', String(item.width || 1200));
-              formData.append('height', String(item.height || 800));
-
-              const data = await uploadFileWithProgress(formData, {
-                useTwoPhaseSse: true,
+              const data = await uploadResumableMedia(payloadBlob, {
+                fileName: item.file.name,
+                mimeType: payloadBlob.type || item.file.type || 'application/octet-stream',
+                lastModified: item.file.lastModified,
+                thumbBlob: item.thumbBlob && item.thumbBlob.type.startsWith('image/') ? item.thumbBlob : undefined,
+                width: item.width || 1200,
+                height: item.height || 800,
                 expectConversion: Boolean(item.needsConversion),
                 signal: controller.signal,
                 onProgress: (pct, phase, info) => {
@@ -738,6 +762,9 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 width: data.width || item.width || 1200,
                 height: data.height || item.height || 800,
               };
+
+              // Persist completed upload meta so a mobile tab reload won't lose finished items
+              saveCompletedMeta(getFileFingerprint(item.file), uploadedMeta);
 
               updateItem(id, {
                 mainStorageKey: data.storageKey,
@@ -1006,6 +1033,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                           style={{ width: `${Math.max(5, Math.min(100, totalPct))}%` }}
                         />
                       </div>
+                      {!isPublishing && (
+                        <p className="text-[10.5px] text-[var(--text-muted)] leading-snug">
+                          Resumable upload · progress is saved automatically if your screen locks or connection drops.
+                        </p>
+                      )}
                     </div>
                   );
                 })()}

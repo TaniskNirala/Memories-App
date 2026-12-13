@@ -44,6 +44,4 @@ services:
   region: singapore
   buildCommand: npm install --legacy-peer-deps && npm run build
   startCommand: npm start
-  domains:
-  - nest.qzz.io
   autoDeployTrigger: commit

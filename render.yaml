@@ -1,0 +1,49 @@
+# Exported from Render on 2026-12-13T12:40:40Z
+version: "1"
+services:
+- type: web
+  name: Memories-App
+  runtime: node
+  repo: https://github.com/TaniskNirala/Memories-App
+  plan: free
+  envVars:
+  - key: APP_URL
+    sync: false
+  - key: STORAGE_SIGNING_SECRET
+    sync: false
+  - key: DATABASE_URL
+    sync: false
+  - key: STORAGE_BACKEND
+    sync: false
+  - key: TELEGRAM_CHAT_ID
+    sync: false
+  - key: TELEGRAM_SESSION
+    sync: false
+  - key: TELEGRAM_API_HASH
+    sync: false
+  - key: TELEGRAM_API_ID
+    sync: false
+  - key: S3_SECRET_ACCESS_KEY
+    sync: false
+  - key: S3_ACCESS_KEY_ID
+    sync: false
+  - key: S3_REGION
+    sync: false
+  - key: S3_BUCKET
+    sync: false
+  - key: S3_ENDPOINT
+    sync: false
+  - key: TURSO_AUTH_TOKEN
+    sync: false
+  - key: TURSO_DATABASE_URL
+    sync: false
+  - key: SESSION_SECRET
+    sync: false
+  - key: NODE_ENV
+    sync: false
+  region: singapore
+  buildCommand: npm install --legacy-peer-deps && npm run build
+  startCommand: npm start
+  domains:
+  - nest.qzz.io
+  autoDeployTrigger: commit

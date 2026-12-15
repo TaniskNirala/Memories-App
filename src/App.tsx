@@ -15,7 +15,7 @@ import { CirclesPage } from './components/CirclesPage.tsx';
 import { CommandPalette, PaletteAction } from './components/CommandPalette.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
-import { FeedItem, Group, NotificationItem } from './types/index.ts';
+import { FeedItem, Group, NotificationItem, PostFile } from './types/index.ts';
 import { RefreshCw, Upload, AlertTriangle } from 'lucide-react';
 import { Avatar, Modal, PageHero } from './components/ui/kit.tsx';
 import { FeedbackProvider, useFeedback } from './components/ui/Feedback.tsx';
@@ -90,6 +90,7 @@ const MainContent: React.FC = () => {
   const [viewerMode, setViewerMode] = useState<'grid' | 'expanded'>('expanded');
   const [commentsItem, setCommentsItem] = useState<FeedItem | null>(null);
   const [commentsGroupId, setCommentsGroupId] = useState<string | undefined>(undefined);
+  const [commentsFileId, setCommentsFileId] = useState<string | null>(null);
   const [highlightCommentId, setHighlightCommentId] = useState<string | undefined>(undefined);
   const [shareItem, setShareItem] = useState<FeedItem | null>(null);
   const [activeCollectionId, setActiveCollectionId] = useState<string | null>(null);
@@ -193,9 +194,14 @@ const MainContent: React.FC = () => {
     }
   }, []);
 
-  const handleOpenComments = useCallback((item: FeedItem) => {
+  const handleOpenComments = useCallback((item: FeedItem, file?: PostFile | null) => {
+    setCommentsGroupId(
+      selectedGroupId || item.activeGroupId || item.placements?.[0]?.groupId
+    );
+    setCommentsFileId(file?.id ?? null);
+    setHighlightCommentId(undefined);
     setCommentsItem(item);
-  }, []);
+  }, [selectedGroupId]);
 
   const handleOpenCollection = useCallback((colId: string) => {
     setActiveCollectionId(colId);
@@ -561,6 +567,7 @@ const MainContent: React.FC = () => {
     const params = new URLSearchParams(queryPart || '');
     const groupId = params.get('group') || undefined;
     const commentId = params.get('comment') || undefined;
+    const fileId = params.get('file') || undefined;
 
     // 1. Post target: /post/:id
     const postMatch = pathPart.match(/^\/post\/([a-zA-Z0-9_-]+)/);
@@ -574,7 +581,8 @@ const MainContent: React.FC = () => {
       let targetPost = feedItems.find((f) => f.id === postId);
       if (!targetPost) {
         try {
-          const res = await apiFetch(`/api/posts/${postId}`);
+          const qs = groupId ? `?groupId=${encodeURIComponent(groupId)}` : '';
+          const res = await apiFetch(`/api/posts/${postId}${qs}`);
           if (res.ok) {
             const data = await res.json();
             if (data.post) {
@@ -590,7 +598,12 @@ const MainContent: React.FC = () => {
       }
 
       if (targetPost) {
+        if (fileId && targetPost.type === 'single_post') {
+          const fileIdx = targetPost.files.findIndex((f) => f.id === fileId);
+          handleOpenViewer(targetPost, fileIdx >= 0 ? fileIdx : 0, 'expanded');
+        }
         setCommentsGroupId(groupId);
+        setCommentsFileId(fileId || null);
         setHighlightCommentId(commentId);
         setCommentsItem(targetPost);
       }
@@ -621,6 +634,7 @@ const MainContent: React.FC = () => {
         }
         if (targetAlbum) {
           setCommentsGroupId(groupId);
+          setCommentsFileId(null);
           setHighlightCommentId(commentId);
           setCommentsItem(targetAlbum);
           return;
@@ -987,10 +1001,12 @@ const MainContent: React.FC = () => {
           initialMode={viewerMode}
           isOpen={true}
           onClose={() => setViewerItem(null)}
-          onOpenComments={(item) => {
+          onOpenComments={(item, file) => {
             setCommentsGroupId(
               selectedGroupId || item.activeGroupId || item.placements?.[0]?.groupId
             );
+            setCommentsFileId(file?.id ?? null);
+            setHighlightCommentId(undefined);
             setCommentsItem(item);
           }}
           onOpenShareModal={(item) => setShareItem(item)}
@@ -1010,11 +1026,42 @@ const MainContent: React.FC = () => {
         onClose={() => {
           setCommentsItem(null);
           setCommentsGroupId(undefined);
+          setCommentsFileId(null);
           setHighlightCommentId(undefined);
         }}
         item={commentsItem}
         groupId={commentsGroupId}
+        initialFileId={commentsFileId}
         highlightCommentId={highlightCommentId}
+        onCommentCountChange={({ itemId, targetType, targetId, count }) => {
+          const updateSinglePost = (entry: FeedItem): FeedItem => {
+            if (entry.id !== itemId) return entry;
+            if (entry.type === 'collection_card') {
+              return targetType === 'album' ? { ...entry, commentsCount: count } : entry;
+            }
+            const nextFiles =
+              targetType === 'file'
+                ? entry.files.map((f) => (f.id === targetId ? { ...f, commentsCount: count } : f))
+                : entry.files;
+            const prevFileSum = entry.files.reduce((sum, f) => sum + (f.commentsCount || 0), 0);
+            const nextFileSum = nextFiles.reduce((sum, f) => sum + (f.commentsCount || 0), 0);
+            const baseMemoryCount =
+              typeof entry.memoryCommentsCount === 'number'
+                ? entry.memoryCommentsCount
+                : Math.max(0, (entry.commentsCount || 0) - prevFileSum);
+            const nextMemoryCount = targetType === 'post' ? count : baseMemoryCount;
+            return {
+              ...entry,
+              files: nextFiles,
+              memoryCommentsCount: nextMemoryCount,
+              commentsCount: nextMemoryCount + nextFileSum,
+            };
+          };
+
+          setFeedItems((prev) => prev.map(updateSinglePost));
+          setViewerItem((prev) => (prev ? updateSinglePost(prev) : prev));
+          setCommentsItem((prev) => (prev ? updateSinglePost(prev) : prev));
+        }}
         onReactionToggle={async (targetId, groupId, emoji) => {
           try {
             const res = await apiFetch('/api/reactions/toggle', {

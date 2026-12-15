@@ -417,13 +417,13 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
               )}
 
               {isFourth && (
-                <div className="absolute inset-0 bg-black/70 flex flex-col items-center justify-center text-white hover:bg-black/60 transition">
-                  <span className="font-display font-bold text-xl sm:text-2xl text-amber-300">
+                <div className="absolute inset-0 bg-black/70 flex flex-col items-center justify-center px-2 text-center text-white hover:bg-black/60 transition">
+                  <span className="font-display font-bold text-xl sm:text-2xl text-amber-300 leading-none">
                     +{extraCount + 1}
                   </span>
-                  <span className="text-[10px] sm:text-xs text-neutral-200 flex items-center gap-1 font-medium mt-0.5">
-                    <Grid className="w-3.5 h-3.5 text-amber-400" />
-                    <span>View Photos</span>
+                  <span className="text-[10px] sm:text-xs text-neutral-200 flex items-center gap-1 font-medium mt-1 whitespace-nowrap">
+                    <Grid className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span>View {count} Photos</span>
                   </span>
                 </div>
               )}
@@ -431,17 +431,6 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
           );
         })}
       </div>
-
-      <button
-        onClick={(e) => {
-          e.stopPropagation();
-          onOpenViewer(item, 0, 'grid');
-        }}
-        className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-full bg-black/80 hover:bg-black/90 border border-white/20 text-white text-[11px] font-medium flex items-center gap-1.5 shadow-lg transition"
-      >
-        <Images className="w-3.5 h-3.5 text-amber-400" />
-        <span>{count} Photos</span>
-      </button>
     </div>
   );
 });

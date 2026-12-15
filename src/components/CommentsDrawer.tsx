@@ -1,18 +1,27 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { ReactionIcon } from './Icons.tsx';
-import { X, Send, Trash2, Edit2, CornerDownRight, Check, Smile } from 'lucide-react';
-import { FeedItem, CommentItem, GroupMember } from '../types/index.ts';
+import { X, Send, Trash2, Edit2, CornerDownRight, Check, ChevronLeft, ChevronRight, Film, Music } from 'lucide-react';
+import { FeedItem, CommentItem, GroupMember, PostFile } from '../types/index.ts';
 import { useAuth, apiFetch } from '../context/AuthContext.tsx';
 import { Avatar } from './ui/kit.tsx';
 import { useFeedback } from './ui/Feedback.tsx';
+import { formatCount } from '../lib/format.ts';
+import { isVideoMedia, isAudioMedia, getVideoPosterUrl } from '../utils/videoThumbnail.ts';
 
 interface CommentsDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   item: FeedItem | null;
   groupId?: string;
+  initialFileId?: string | null;
   highlightCommentId?: string;
   onReactionToggle?: (targetId: string, groupId: string, emoji: string) => void;
+  onCommentCountChange?: (info: {
+    itemId: string;
+    targetType: 'post' | 'album' | 'file';
+    targetId: string;
+    count: number;
+  }) => void;
 }
 
 const EMOJIS = ['❤️', '🔥', '😂', '👏', '🎉', '😮'];
@@ -22,11 +31,13 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
   onClose,
   item,
   groupId,
+  initialFileId = null,
   highlightCommentId,
   onReactionToggle,
+  onCommentCountChange,
 }) => {
   const { toast } = useFeedback();
-  const { user, isAdmin } = useAuth();
+  useAuth();
   const [comments, setComments] = useState<CommentItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [text, setText] = useState('');
@@ -36,19 +47,68 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
   const [groupMembers, setGroupMembers] = useState<GroupMember[]>([]);
   const [showMentionSuggestions, setShowMentionSuggestions] = useState(false);
   const [mentionFilter, setMentionFilter] = useState('');
+  const [selectedFileId, setSelectedFileId] = useState<string | null>(initialFileId);
+  const [liveCountsByTarget, setLiveCountsByTarget] = useState<Record<string, number>>({});
 
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const activeGroupId = groupId || item?.activeGroupId || item?.placements?.[0]?.groupId || (item?.placements?.[0] as any)?.group_id;
+  const activeGroupId =
+    groupId ||
+    item?.activeGroupId ||
+    item?.placements?.[0]?.groupId ||
+    (item?.placements?.[0] as any)?.group_id;
 
-  const fetchComments = async () => {
-    if (!item || !activeGroupId) return;
+  const postFiles: PostFile[] = item?.type === 'single_post' ? item.files || [] : [];
+  const hasMultiplePhotos = item?.type === 'single_post' && postFiles.length > 1;
+  const activeFileIndex =
+    hasMultiplePhotos && selectedFileId
+      ? postFiles.findIndex((f) => f.id === selectedFileId)
+      : -1;
+  const activeFile = activeFileIndex >= 0 ? postFiles[activeFileIndex] : null;
+
+  const commentTargetType: 'post' | 'album' | 'file' = activeFile
+    ? 'file'
+    : item?.type === 'single_post'
+      ? 'post'
+      : 'album';
+  const commentTargetId = activeFile ? activeFile.id : item?.id || '';
+
+  // Sync scope when drawer opens or target item/initialFileId changes
+  useEffect(() => {
+    if (!isOpen || !item) return;
+    const files = item.type === 'single_post' ? item.files || [] : [];
+    const canTargetFile =
+      files.length > 1 && Boolean(initialFileId) && files.some((f) => f.id === initialFileId);
+    setSelectedFileId(canTargetFile ? (initialFileId ?? null) : null);
+    setText('');
+    setReplyingTo(null);
+    setEditingCommentId(null);
+    setLiveCountsByTarget({});
+  }, [isOpen, item?.id, initialFileId]);
+
+  const fetchComments = async (
+    targetTypeArg = commentTargetType,
+    targetIdArg = commentTargetId
+  ) => {
+    if (!item || !activeGroupId || !targetIdArg) return;
     setLoading(true);
     try {
-      const res = await apiFetch(`/api/comments?targetType=${item.type === 'single_post' ? 'post' : 'album'}&targetId=${item.id}&groupId=${activeGroupId}`);
+      const res = await apiFetch(
+        `/api/comments?targetType=${encodeURIComponent(targetTypeArg)}&targetId=${encodeURIComponent(targetIdArg)}&groupId=${encodeURIComponent(activeGroupId)}`
+      );
       if (res.ok) {
         const data = await res.json();
-        setComments(data.comments || []);
+        const loaded: CommentItem[] = data.comments || [];
+        setComments(loaded);
+        const activeCount = loaded.filter((c) => !c.isDeleted).length;
+        const targetKey = `${targetTypeArg}:${targetIdArg}`;
+        setLiveCountsByTarget((prev) => ({ ...prev, [targetKey]: activeCount }));
+        onCommentCountChange?.({
+          itemId: item.id,
+          targetType: targetTypeArg,
+          targetId: targetIdArg,
+          count: activeCount,
+        });
       }
     } catch (e) {
       console.error('Failed to load comments', e);
@@ -71,13 +131,18 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
   };
 
   useEffect(() => {
-    if (isOpen && item && activeGroupId) {
-      fetchComments();
-      fetchGroupMembers();
-      setText('');
+    if (isOpen && item && activeGroupId && commentTargetId) {
+      fetchComments(commentTargetType, commentTargetId);
       setReplyingTo(null);
+      setEditingCommentId(null);
     }
-  }, [isOpen, item, activeGroupId]);
+  }, [isOpen, item?.id, activeGroupId, commentTargetType, commentTargetId]);
+
+  useEffect(() => {
+    if (isOpen && activeGroupId) {
+      fetchGroupMembers();
+    }
+  }, [isOpen, activeGroupId]);
 
   // Scroll to and highlight targeted comment from notifications
   useEffect(() => {
@@ -130,8 +195,8 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          targetType: item.type === 'single_post' ? 'post' : 'album',
-          targetId: item.id,
+          targetType: commentTargetType,
+          targetId: commentTargetId,
           groupId: activeGroupId,
           text: text.trim(),
           parentId: replyingTo ? replyingTo.id : null,
@@ -141,10 +206,14 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
       if (res.ok) {
         setText('');
         setReplyingTo(null);
-        fetchComments();
+        fetchComments(commentTargetType, commentTargetId);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        toast(err.error || 'Could not post comment. Please try again.', 'error');
       }
     } catch (err) {
       console.error('Failed to post comment', err);
+      toast('Could not post comment. Please try again.', 'error');
     }
   };
 
@@ -158,7 +227,7 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
       });
       if (res.ok) {
         setEditingCommentId(null);
-        fetchComments();
+        fetchComments(commentTargetType, commentTargetId);
       }
     } catch (err) {
       console.error('Edit comment failed', err);
@@ -170,7 +239,7 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
     try {
       const res = await apiFetch(`/api/comments/${commentId}`, { method: 'DELETE' });
       if (res.ok) {
-        fetchComments();
+        fetchComments(commentTargetType, commentTargetId);
       } else {
         toast('Could not delete the comment. Please try again.', 'error');
       }
@@ -179,6 +248,35 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
       toast('Could not delete the comment. Please try again.', 'error');
     }
   };
+
+  const activeFileNoun = activeFile
+    ? isVideoMedia(activeFile)
+      ? 'Video'
+      : isAudioMedia(activeFile)
+        ? 'Audio'
+        : 'Photo'
+    : 'Photo';
+
+  const fileCountsSum = postFiles.reduce((sum, f) => {
+    const key = `file:${f.id}`;
+    return sum + (key in liveCountsByTarget ? liveCountsByTarget[key] : f.commentsCount || 0);
+  }, 0);
+
+  const memoryFallbackCount =
+    item.type === 'single_post' && typeof item.memoryCommentsCount === 'number'
+      ? item.memoryCommentsCount
+      : Math.max(0, (item.commentsCount || 0) - fileCountsSum);
+
+  const memoryTabCount =
+    `post:${item.id}` in liveCountsByTarget
+      ? liveCountsByTarget[`post:${item.id}`]
+      : memoryFallbackCount;
+
+  const activeFileTabCount = activeFile
+    ? `file:${activeFile.id}` in liveCountsByTarget
+      ? liveCountsByTarget[`file:${activeFile.id}`]
+      : activeFile.commentsCount || 0
+    : fileCountsSum;
 
   // Group comments into root threads
   const rootComments = comments.filter((c) => !c.parentId);
@@ -210,21 +308,118 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
 
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3 border-b border-[var(--border-color)]">
-          <div>
-            <h3 className="font-display font-bold text-sm text-[var(--text-primary)]">
-              Circle Conversation
+          <div className="min-w-0">
+            <h3 className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
+              {activeFile ? `${activeFileNoun} #${activeFileIndex + 1} Conversation` : 'Circle Conversation'}
             </h3>
             <span className="text-[11px] text-[var(--accent-coral)]">
               {activeGroupId ? 'Private to this circle placement' : 'No circle selected'}
             </span>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition"
+            aria-label="Close comments"
+            className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {/* Multi-photo scope switcher: Whole Memory vs Individual Photo */}
+        {activeGroupId && hasMultiplePhotos && (
+          <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/45 space-y-2">
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-color)]">
+              <button
+                type="button"
+                onClick={() => setSelectedFileId(null)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap cursor-pointer ${
+                  !activeFile
+                    ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs border border-[var(--border-subtle)]'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                Whole Memory ({formatCount(memoryTabCount)})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!activeFile && postFiles[0]) {
+                    setSelectedFileId(postFiles[0].id);
+                  }
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap cursor-pointer ${
+                  activeFile
+                    ? 'bg-[var(--accent-coral)] text-white shadow-xs'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {activeFile
+                  ? `${activeFileNoun} #${activeFileIndex + 1} (${formatCount(activeFileTabCount)})`
+                  : `By Photo (${formatCount(fileCountsSum)})`}
+              </button>
+            </div>
+
+            {activeFile && (
+              <div className="flex items-center justify-between gap-2.5 px-2.5 py-1.5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)]">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-lg overflow-hidden bg-neutral-900 border border-[var(--border-color)] shrink-0 flex items-center justify-center">
+                    {isAudioMedia(activeFile) ? (
+                      <Music className="w-4 h-4 text-amber-400" />
+                    ) : isVideoMedia(activeFile) && !getVideoPosterUrl(activeFile) ? (
+                      <Film className="w-4 h-4 text-amber-400" />
+                    ) : (
+                      <img
+                        src={
+                          isVideoMedia(activeFile)
+                            ? getVideoPosterUrl(activeFile)
+                            : activeFile.thumbUrl || activeFile.viewUrl
+                        }
+                        alt={`${activeFileNoun} #${activeFileIndex + 1}`}
+                        className="w-full h-full object-cover"
+                      />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                      {activeFileNoun} #{activeFileIndex + 1} of {postFiles.length}
+                    </p>
+                    <p className="text-[10.5px] text-[var(--text-muted)] truncate">
+                      Comments here appear only on this item
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    aria-label="Previous photo"
+                    title="Previous photo"
+                    onClick={() => {
+                      const prevIdx = (activeFileIndex - 1 + postFiles.length) % postFiles.length;
+                      setSelectedFileId(postFiles[prevIdx].id);
+                    }}
+                    className="w-7 h-7 rounded-lg flex items-center justify-center bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Next photo"
+                    title="Next photo"
+                    onClick={() => {
+                      const nextIdx = (activeFileIndex + 1) % postFiles.length;
+                      setSelectedFileId(postFiles[nextIdx].id);
+                    }}
+                    className="w-7 h-7 rounded-lg flex items-center justify-center bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-elevated)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition cursor-pointer"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {!activeGroupId ? (
           <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
@@ -236,27 +431,30 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
           <>
             {/* Reaction quick bar */}
             <div className="flex items-center justify-center gap-2 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/50">
-          <span className="text-[11px] text-[var(--text-muted)] mr-1">React:</span>
-          {EMOJIS.map((emoji) => (
-            <button
-              key={emoji}
-              onClick={() => onReactionToggle && onReactionToggle(item.id, activeGroupId, emoji)}
-              className="w-8 h-8 flex items-center justify-center hover:scale-125 transition text-base"
-            >
-              <ReactionIcon reaction={emoji} className="w-5 h-5" />
-            </button>
-          ))}
-        </div>
-
-        {/* Scrollable Comments List */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-3">
-          {loading ? (
-            <div className="text-center py-8 text-xs text-[var(--text-muted)]">Loading comments...</div>
-          ) : rootComments.length === 0 ? (
-            <div className="text-center py-12 text-xs text-[var(--text-muted)]">
-              No comments in this circle yet. Start the conversation!
+              <span className="text-[11px] text-[var(--text-muted)] mr-1">React:</span>
+              {EMOJIS.map((emoji) => (
+                <button
+                  key={emoji}
+                  type="button"
+                  onClick={() => onReactionToggle && onReactionToggle(item.id, activeGroupId, emoji)}
+                  className="w-8 h-8 flex items-center justify-center hover:scale-125 transition text-base"
+                >
+                  <ReactionIcon reaction={emoji} className="w-5 h-5" />
+                </button>
+              ))}
             </div>
-          ) : (
+
+            {/* Scrollable Comments List */}
+            <div className="flex-1 overflow-y-auto p-4 space-y-3">
+              {loading ? (
+                <div className="text-center py-8 text-xs text-[var(--text-muted)]">Loading comments...</div>
+              ) : rootComments.length === 0 ? (
+                <div className="text-center py-12 text-xs text-[var(--text-muted)]">
+                  {activeFile
+                    ? `No comments on ${activeFileNoun} #${activeFileIndex + 1} yet. Be the first to comment!`
+                    : 'No comments in this circle yet. Start the conversation!'}
+                </div>
+              ) : (
             rootComments.map((comment) => (
               <div key={comment.id} className="space-y-2">
                 {/* Root Comment */}
@@ -436,12 +634,17 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
               type="text"
               value={text}
               onChange={handleInputChange}
-              placeholder="Add a comment... (use @ to mention friends or @everyone)"
+              placeholder={
+                activeFile
+                  ? `Comment on ${activeFileNoun} #${activeFileIndex + 1}... (use @ to mention)`
+                  : 'Add a comment... (use @ to mention friends or @everyone)'
+              }
               className="flex-1 px-3 py-2 text-xs rounded-xl bg-[var(--bg-surface)] border border-[var(--border-color)] text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-hidden"
             />
             <button
               type="submit"
               disabled={!text.trim()}
+              aria-label="Send comment"
               className="p-2 rounded-xl bg-[var(--accent-coral)] hover:opacity-90 disabled:opacity-40 text-white transition playful-btn shrink-0"
             >
               <Send className="w-4 h-4" />

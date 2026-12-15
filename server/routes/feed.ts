@@ -3,6 +3,7 @@ import { queryOne, queryAll } from '../db.ts';
 import { AuthenticatedRequest, requireApproved } from '../middleware/auth.ts';
 import { getStorageAdapter } from '../storage/index.ts';
 import { avatarUrlFor } from '../security/avatars.ts';
+import { getPostCommentCountsForGroup } from '../security/commentAccess.ts';
 import type { Row } from '../rows.ts';
 
 export const feedRouter = Router();
@@ -198,16 +199,19 @@ feedRouter.get('/', async (req: AuthenticatedRequest, res) => {
       // Target group for comments/reactions
       const activeGroupId = groupId || placements[0]?.groupId || placements[0]?.group_id;
 
-      let commentsCount = 0;
+      const commentCounts = getPostCommentCountsForGroup(
+        String(p.id),
+        rawFiles.map((f) => String(f.id)),
+        activeGroupId ? String(activeGroupId) : undefined
+      );
+      const filesWithCommentCounts = filesWithUrls.map((f) => ({
+        ...f,
+        commentsCount: commentCounts.fileCounts[String(f.id)] || 0,
+      }));
+      const commentsCount = commentCounts.totalCommentsCount;
       let reactions: any[] = [];
 
       if (activeGroupId) {
-        const cCount = queryOne<{ count: number }>(
-          "SELECT COUNT(*) as count FROM comments WHERE target_type = 'post' AND target_id = ? AND group_id = ? AND deleted_at IS NULL",
-          [p.id, activeGroupId]
-        );
-        commentsCount = cCount?.count || 0;
-
         const reactRows = queryAll<Row>(
           `SELECT emoji, COUNT(*) as count,
                   MAX(CASE WHEN user_id = ? THEN 1 ELSE 0 END) as user_reacted
@@ -239,10 +243,11 @@ feedRouter.get('/', async (req: AuthenticatedRequest, res) => {
           avatarColor: p.owner_avatar_color,
           avatarUrl: avatarUrlFor(p.owner_avatar_url),
         },
-        files: filesWithUrls,
+        files: filesWithCommentCounts,
         placements,
         activeGroupId,
         commentsCount,
+        memoryCommentsCount: commentCounts.memoryCommentsCount,
         reactions,
       };
     })

@@ -1,5 +1,5 @@
-const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|mkv|avi|ogv|3gp|3g2|wmv|flv|f4v|mpg|mpeg|mpe|ts|mts|m2ts|vob|asf|divx|rmvb|hevc|h265)(\?|#|$)/i;
-const AUDIO_EXT_RE = /\.(mp3|m4a|wav|ogg|oga|opus|aac|flac|amr|wma|aiff|aif|caf|alac|mka)(\?|#|$)/i;
+const VIDEO_EXT_RE = /\.(mp4|webm|mov|qt|m4v|mp4v|mkv|avi|ogv|ogm|3gp|3gpp|3g2|wmv|flv|f4v|mpg|mpeg|mpe|m2v|ts|mts|m2ts|mod|tod|vob|asf|divx|rmvb|hevc|h265)(\?|#|$)/i;
+const AUDIO_EXT_RE = /\.(mp3|m4a|m4b|wav|ogg|oga|opus|aac|flac|amr|wma|aiff|aif|caf|alac|mka)(\?|#|$)/i;
 
 export interface MediaLike {
   fileType?: string;
@@ -49,9 +49,33 @@ export function getVideoPosterUrl(media?: MediaLike | null): string | undefined 
   return media.thumbUrl;
 }
 
+// Limit concurrent hidden <video> thumbnail decoders so selecting many videos on mobile never exhausts hardware decoders
+const MAX_CONCURRENT_VIDEO_DECODES = 2;
+let activeVideoDecodes = 0;
+const videoDecodeWaiters: Array<() => void> = [];
+
+function acquireVideoDecodeSlot(): Promise<void> {
+  if (activeVideoDecodes < MAX_CONCURRENT_VIDEO_DECODES) {
+    activeVideoDecodes++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    videoDecodeWaiters.push(() => {
+      activeVideoDecodes++;
+      resolve();
+    });
+  });
+}
+
+function releaseVideoDecodeSlot(): void {
+  activeVideoDecodes = Math.max(0, activeVideoDecodes - 1);
+  const next = videoDecodeWaiters.shift();
+  if (next) next();
+}
+
 /**
  * Captures a crisp JPEG poster frame from a selected video File in the browser.
- * Returns null gracefully if the browser cannot decode the video codec within 4 seconds.
+ * Returns null gracefully if the browser cannot decode the video codec within 4.5 seconds.
  */
 export async function extractVideoThumbnail(
   file: File
@@ -60,6 +84,17 @@ export async function extractVideoThumbnail(
     return null;
   }
 
+  await acquireVideoDecodeSlot();
+  try {
+    return await extractVideoThumbnailInner(file);
+  } finally {
+    releaseVideoDecodeSlot();
+  }
+}
+
+function extractVideoThumbnailInner(
+  file: File
+): Promise<{ thumbBlob: Blob; previewUrl: string; width: number; height: number } | null> {
   return new Promise((resolve) => {
     const video = document.createElement('video');
     const objectUrl = URL.createObjectURL(file);

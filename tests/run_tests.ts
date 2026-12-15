@@ -848,6 +848,129 @@ async function runTests() {
     }
 
     // -------------------------------------------------------------
+    // Test 15: Per-photo comments in multi-photo memories & access checks
+    // -------------------------------------------------------------
+    console.log('\n[Test 15] Per-photo comments isolation, access control & counts:');
+    try {
+      const mayaToken = await loginUser(baseUrl, 'maya', 'secret123');
+      const leoToken = await loginUser(baseUrl, 'leo', 'ResetBackPassword!789');
+      const samToken = await loginUser(baseUrl, 'sam', 'secret123');
+      const mayaAuth = { Authorization: `Bearer ${mayaToken}`, 'Content-Type': 'application/json' };
+      const leoAuth = { Authorization: `Bearer ${leoToken}`, 'Content-Type': 'application/json' };
+      const samAuth = { Authorization: `Bearer ${samToken}`, 'Content-Type': 'application/json' };
+
+      const multiPostId = 'p-multi-photo-comments';
+      const file1Id = 'pf-multi-1';
+      const file2Id = 'pf-multi-2';
+      const nowIso = new Date().toISOString();
+
+      run(
+        `INSERT OR REPLACE INTO posts (id, owner_id, caption, taken_at, uploaded_at, date_basis, is_standalone, created_at)
+         VALUES (?, 'u-maya', 'Multi photo trip', ?, ?, 'taken_at', 1, ?)`,
+        [multiPostId, nowIso, nowIso, nowIso]
+      );
+      run(
+        `INSERT OR REPLACE INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type)
+         VALUES (?, ?, 'posts/u-maya/p1.jpg', 'photo', 0, 'posts/u-maya/p1.jpg', 1000, 'image/jpeg')`,
+        [file1Id, multiPostId]
+      );
+      run(
+        `INSERT OR REPLACE INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type)
+         VALUES (?, ?, 'posts/u-maya/p2.jpg', 'photo', 1, 'posts/u-maya/p2.jpg', 1000, 'image/jpeg')`,
+        [file2Id, multiPostId]
+      );
+      run(
+        `INSERT OR REPLACE INTO item_groups (id, item_type, item_id, group_id, added_by, is_reference, reference_status, added_at)
+         VALUES ('ig-multi-hikers', 'post', ?, ?, 'u-maya', 0, 'approved', ?)`,
+        [multiPostId, gHikersId, nowIso]
+      );
+
+      // Leo (in Weekend Hikers) posts a comment specifically on Photo #2 (file2Id)
+      const postFileCommentRes = await fetch(`${baseUrl}/api/comments`, {
+        method: 'POST',
+        headers: leoAuth,
+        body: JSON.stringify({
+          targetType: 'file',
+          targetId: file2Id,
+          groupId: gHikersId,
+          text: 'Amazing angle on photo 2!',
+        }),
+      });
+      if (postFileCommentRes.status !== 201) {
+        const body = await postFileCommentRes.text();
+        throw new Error(`Expected 201 posting file comment, got ${postFileCommentRes.status}: ${body}`);
+      }
+
+      // Photo #1 has 0 comments; Photo #2 has 1 comment
+      const file1Comments = await (
+        await fetch(`${baseUrl}/api/comments?targetType=file&targetId=${file1Id}&groupId=${gHikersId}`, {
+          headers: mayaAuth,
+        })
+      ).json();
+      const file2Comments = await (
+        await fetch(`${baseUrl}/api/comments?targetType=file&targetId=${file2Id}&groupId=${gHikersId}`, {
+          headers: mayaAuth,
+        })
+      ).json();
+      if ((file1Comments.comments || []).length !== 0) {
+        throw new Error('Comment on Photo #2 leaked into Photo #1');
+      }
+      if ((file2Comments.comments || []).length !== 1 || file2Comments.comments[0].text !== 'Amazing angle on photo 2!') {
+        throw new Error(`Expected Photo #2 comment, got ${JSON.stringify(file2Comments)}`);
+      }
+
+      // Sam (not in Weekend Hikers) cannot read or post comments on Photo #2
+      const samGetFile = await fetch(
+        `${baseUrl}/api/comments?targetType=file&targetId=${file2Id}&groupId=${gHikersId}`,
+        { headers: samAuth }
+      );
+      if (samGetFile.status !== 403) {
+        throw new Error(`Non-member read file comments returned ${samGetFile.status}, want 403`);
+      }
+
+      // Also cannot comment on a private post's file via another shared group (Everyone)
+      const samPrivateFileId = 'pf-sam-private-1';
+      run(
+        `INSERT OR REPLACE INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type)
+         VALUES (?, ?, 'posts/u-sam/priv.jpg', 'photo', 0, 'posts/u-sam/priv.jpg', 500, 'image/jpeg')`,
+        [samPrivateFileId, samPostId]
+      );
+      const mayaTryPrivateFile = await fetch(
+        `${baseUrl}/api/comments?targetType=file&targetId=${samPrivateFileId}&groupId=${gEveryoneId}`,
+        { headers: mayaAuth }
+      );
+      if (mayaTryPrivateFile.status !== 403 && mayaTryPrivateFile.status !== 404) {
+        throw new Error(`Unauthorized file access via shared circle returned ${mayaTryPrivateFile.status}, want 403 or 404`);
+      }
+
+      // Feed & post detail return per-file commentsCount and combined total commentsCount
+      const postDetail: any = await (
+        await fetch(`${baseUrl}/api/posts/${multiPostId}?groupId=${gHikersId}`, { headers: mayaAuth })
+      ).json();
+      const f1 = postDetail.post?.files?.find((f: any) => f.id === file1Id);
+      const f2 = postDetail.post?.files?.find((f: any) => f.id === file2Id);
+      if (f1?.commentsCount !== 0 || f2?.commentsCount !== 1 || postDetail.post?.commentsCount !== 1) {
+        throw new Error(`Unexpected file/post comment counts: ${JSON.stringify(postDetail.post)}`);
+      }
+
+      // Maya received notification linking to Photo #2 (?file=...)
+      const mayaNotifs: any = await (
+        await fetch(`${baseUrl}/api/notifications`, { headers: mayaAuth })
+      ).json();
+      const photoNotif = (mayaNotifs.notifications || []).find(
+        (n: any) => typeof n.link === 'string' && n.link.includes(`file=${file2Id}`)
+      );
+      if (!photoNotif) {
+        throw new Error('Owner did not receive notification with fileId deep link');
+      }
+
+      results.push({ name: 'Per-photo comments isolation, access control & counts', passed: true });
+    } catch (err: any) {
+      console.error('✗ FAIL: Test 15 failed:', err.message);
+      results.push({ name: 'Per-photo comments isolation, access control & counts', passed: false, error: err.message });
+    }
+
+    // -------------------------------------------------------------
     // Summary
     // -------------------------------------------------------------
     console.log('\n=======================================');

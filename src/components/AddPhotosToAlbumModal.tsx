@@ -215,14 +215,14 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
         id: crypto.randomUUID(),
         file: f,
         liveVideoFile,
-        previewUrl: serverPreview ? '' : URL.createObjectURL(f),
+        previewUrl: serverPreview || f.type.startsWith('video/') ? '' : URL.createObjectURL(f),
         status: cachedMeta ? ('done' as const) : ('pending' as const),
         progress: cachedMeta ? 100 : 0,
         uploadedMeta: cachedMeta || undefined,
         width: cachedMeta?.width,
         height: cachedMeta?.height,
         hasImagePreview: f.type.startsWith('image/') && !serverPreview,
-        previewPending: serverPreview,
+        previewPending: serverPreview || f.type.startsWith('video/'),
         needsConversion: willNeedServerConversion(f) || Boolean(liveVideoFile && willNeedServerConversion(liveVideoFile)),
       };
     });
@@ -232,11 +232,18 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
     for (const qItem of newItems) {
       if (qItem.file.type.startsWith('video/')) {
         extractVideoThumbnail(qItem.file).then((thumb) => {
-          if (!thumb) return;
           setQueueSynced((prev) =>
             prev.map((item) =>
               item.id === qItem.id
-                ? { ...item, previewUrl: thumb.previewUrl, thumbBlob: thumb.thumbBlob, hasImagePreview: true }
+                ? {
+                    ...item,
+                    previewUrl: thumb ? thumb.previewUrl : item.previewUrl,
+                    thumbBlob: thumb ? thumb.thumbBlob : item.thumbBlob,
+                    width: thumb ? thumb.width : item.width,
+                    height: thumb ? thumb.height : item.height,
+                    hasImagePreview: Boolean(thumb),
+                    previewPending: false,
+                  }
                 : item
             )
           );
@@ -935,14 +942,6 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                             <Music className="w-5 h-5" />
                             <span className="text-[8.5px] font-mono text-white/80 line-clamp-1">{item.file.name}</span>
                           </div>
-                        ) : item.file.type.startsWith('video/') && !item.hasImagePreview ? (
-                          <video
-                            src={item.previewUrl}
-                            muted
-                            playsInline
-                            preload="metadata"
-                            className="w-full h-full object-cover"
-                          />
                         ) : item.hasImagePreview && item.previewUrl ? (
                           <img
                             src={item.previewUrl}
@@ -953,6 +952,8 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                           <div className="w-full h-full flex flex-col items-center justify-center bg-neutral-900 text-amber-300 p-1 text-center gap-0.5">
                             {item.previewPending ? (
                               <RefreshCw className="w-4 h-4 animate-spin text-amber-400" />
+                            ) : item.file.type.startsWith('video/') ? (
+                              <Play className="w-4 h-4 text-amber-400" />
                             ) : (
                               <Sparkles className="w-4 h-4 text-amber-400" />
                             )}

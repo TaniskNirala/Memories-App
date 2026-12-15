@@ -86,14 +86,16 @@ export interface FileLike {
 export class UploadHttpError extends Error {
   public readonly status: number;
   public readonly retryable: boolean;
+  public readonly missingChunks?: number[];
 
-  constructor(message: string, status: number, retryable?: boolean) {
+  constructor(message: string, status: number, retryable?: boolean, missingChunks?: number[]) {
     super(message);
     this.name = 'UploadHttpError';
     this.status = status;
     this.retryable =
       retryable ??
       (status === 0 || status === 408 || status === 425 || status === 429 || status >= 500);
+    this.missingChunks = missingChunks;
   }
 }
 
@@ -110,14 +112,22 @@ export function getFileFingerprint(file: { name: string; size: number; lastModif
 }
 
 export function chooseChunkSize(fileSize: number): number {
-  if (fileSize <= 12 * MB) return 2 * MB;
-  return 4 * MB;
+  if (fileSize <= 8 * MB) return 8 * MB;
+  if (fileSize <= 64 * MB) return 4 * MB;
+  return 6 * MB;
 }
 
 export function chooseChunkConcurrency(totalChunks: number, fileSize: number): number {
   if (totalChunks <= 1) return 1;
-  if (totalChunks <= 3 || fileSize < 8 * MB) return 2;
-  return 3;
+  if (totalChunks <= 3 || fileSize < 16 * MB) return Math.min(totalChunks, 3);
+  return 4;
+}
+
+export function computePollDelayMs(pollAttempt: number, isDocumentHidden: boolean, baseIntervalMs = DEFAULT_POLL_INTERVAL_MS): number {
+  if (isDocumentHidden) return Math.max(baseIntervalMs, 1_500);
+  if (pollAttempt <= 0) return Math.min(300, baseIntervalMs);
+  if (pollAttempt === 1) return Math.min(550, baseIntervalMs);
+  return baseIntervalMs;
 }
 
 export function computeChunkPlan(
@@ -436,16 +446,25 @@ export async function runResumableChunkedUpload(
         if (isUploadAbortError(err) || signal?.aborted) throw createUploadAbortError();
         if (!isRetryableUploadError(err)) throw err;
 
-        if (transport.isDocumentHidden() || !transport.isOnline()) {
+        if (!transport.isOnline()) {
           onProgress?.(1, 'server', {
             pct: 1,
             phase: 'server',
             stagePct: 0,
-            label: !transport.isOnline()
-              ? 'Waiting for connection — will resume…'
-              : 'Paused in background — resuming automatically…',
+            label: 'Waiting for internet — will resume automatically…',
           });
-          await transport.waitForForegroundOrOnline(signal, 30_000);
+          await transport.waitForForegroundOrOnline(signal, 15_000);
+          continue;
+        }
+
+        if (transport.isDocumentHidden()) {
+          onProgress?.(1, 'server', {
+            pct: 1,
+            phase: 'server',
+            stagePct: 0,
+            label: 'Connection interrupted while away — resuming…',
+          });
+          await transport.waitForForegroundOrOnline(signal, 15_000);
           continue;
         }
 
@@ -457,17 +476,15 @@ export async function runResumableChunkedUpload(
   }
 
   // 3. Upload chunks in parallel with per-chunk stall watchdog + background auto-pause/resume
-  if (!alreadyFinalizing) {
-    // Upload optional thumbnail best-effort in background (never blocks main chunks)
-    if (thumbBlob && thumbBlob.size > 0 && transport.uploadThumb) {
-      void transport.uploadThumb({ sessionId, thumbBlob, signal }).catch(() => {});
-    }
+  let thumbPromise: Promise<void> | null = null;
+  let completedBytes = 0;
 
-    const plan = computeChunkPlan(file.size, chunkSize, receivedChunks);
-    const completedChunkIndices = new Set<number>(receivedChunks);
+  const uploadChunkIndices = async (indices: number[], initialCompletedBytes: number) => {
+    const completedChunkIndices = new Set<number>(
+      Array.from({ length: totalChunks }, (_, idx) => idx).filter((idx) => !indices.includes(idx))
+    );
     const inFlightBytes = new Map<number, number>();
-
-    let completedBytes = plan.completedBytes;
+    completedBytes = initialCompletedBytes;
     const speedStartTime = transport.now();
     const speedStartBytes = completedBytes;
 
@@ -498,7 +515,7 @@ export async function runResumableChunkedUpload(
       emitTransferProgress();
     }
 
-    const pendingQueue = [...plan.missingIndices];
+    const pendingQueue = [...indices];
     const workerCount = options.concurrency || chooseChunkConcurrency(pendingQueue.length, file.size);
     let fatalError: unknown = null;
 
@@ -520,17 +537,16 @@ export async function runResumableChunkedUpload(
         while (!doneChunk && !fatalError) {
           checkAborted();
 
-          // If user switched apps or lost signal, pause gracefully instead of burning retries
-          if (transport.isDocumentHidden() || !transport.isOnline()) {
+          // Only pause before sending if the browser is genuinely offline; when switching tabs/apps while online,
+          // keep streaming chunks in the background instead of halting prematurely.
+          if (!transport.isOnline()) {
             inFlightBytes.delete(chunkIndex);
             emitTransferProgress(
-              !transport.isOnline()
-                ? `Waiting for internet (${formatTransferProgress(completedBytes, file.size)})…`
-                : `Paused in background (${formatTransferProgress(completedBytes, file.size)}) — resuming…`
+              `Waiting for internet (${formatTransferProgress(completedBytes, file.size)})…`
             );
-            await transport.waitForForegroundOrOnline(signal, 60_000);
+            await transport.waitForForegroundOrOnline(signal, 15_000);
             checkAborted();
-            // Refresh server status in case this chunk actually landed right before sleep
+            // Refresh server status in case this chunk actually landed right before disconnect
             try {
               const st = await transport.getStatus(sessionId!, signal);
               if (st?.receivedChunks?.includes(chunkIndex)) {
@@ -576,14 +592,27 @@ export async function runResumableChunkedUpload(
               throw err;
             }
 
-            // Screen turned off / switched apps / network dropped: pause & auto-resume without failing!
-            if (transport.isDocumentHidden() || !transport.isOnline()) {
+            // If offline or the mobile OS actually suspended the background socket, wait cleanly without burning retries
+            if (!transport.isOnline() || transport.isDocumentHidden()) {
               emitTransferProgress(
                 !transport.isOnline()
                   ? `Connection paused (${formatTransferProgress(completedBytes, file.size)}) — resuming when online…`
-                  : `Paused while away (${formatTransferProgress(completedBytes, file.size)}) — resuming…`
+                  : `Paused in background (${formatTransferProgress(completedBytes, file.size)}) — auto-resuming…`
               );
-              await transport.waitForForegroundOrOnline(signal, 60_000);
+              await transport.waitForForegroundOrOnline(signal, 15_000);
+              checkAborted();
+              try {
+                const st = await transport.getStatus(sessionId!, signal);
+                if (st?.receivedChunks?.includes(chunkIndex)) {
+                  completedChunkIndices.add(chunkIndex);
+                  completedBytes += chunkLen;
+                  doneChunk = true;
+                  emitTransferProgress();
+                  break;
+                }
+              } catch {
+                // proceed to retry chunk
+              }
               continue;
             }
 
@@ -610,30 +639,79 @@ export async function runResumableChunkedUpload(
     );
     await Promise.all(workers);
     if (fatalError) throw fatalError;
+  };
+
+  if (!alreadyFinalizing) {
+    // Start optional thumbnail upload in parallel, then await it briefly before finalizing so it never races `/complete`
+    if (thumbBlob && thumbBlob.size > 0 && transport.uploadThumb) {
+      thumbPromise = transport.uploadThumb({ sessionId, thumbBlob, signal }).catch(() => {});
+    }
+
+    const plan = computeChunkPlan(file.size, chunkSize, receivedChunks);
+    await uploadChunkIndices(plan.missingIndices, plan.completedBytes);
+
+    if (thumbPromise) {
+      // Bound wait to 8s so a slow thumbnail upload can never block the main video from finishing
+      await Promise.race([thumbPromise, transport.sleep(8_000, signal).catch(() => {})]);
+    }
   }
 
   // 4. Trigger async server finalization (returns 202 immediately; server keeps working even if screen locks!)
   let completeAttempt = 0;
+  let missingRecoveryRounds = 0;
   let immediateResult: any = null;
   while (true) {
     checkAborted();
     try {
       const comp = await transport.completeSession(sessionId, signal);
+      if (comp.status === 'incomplete' && Array.isArray(comp.missingChunks) && comp.missingChunks.length > 0) {
+        if (missingRecoveryRounds >= 2) {
+          throw new UploadHttpError(
+            `Upload incomplete (${comp.missingChunks.length} chunk(s) missing)`,
+            409,
+            false,
+            comp.missingChunks
+          );
+        }
+        missingRecoveryRounds++;
+        const missingSet = new Set(comp.missingChunks);
+        const presentIndices = Array.from({ length: totalChunks }, (_, idx) => idx).filter((idx) => !missingSet.has(idx));
+        const recoveryPlan = computeChunkPlan(file.size, chunkSize, presentIndices);
+        await uploadChunkIndices(recoveryPlan.missingIndices, recoveryPlan.completedBytes);
+        continue;
+      }
       if (comp.status === 'done' && comp.result) {
         immediateResult = comp.result;
       }
       break;
     } catch (err) {
       if (isUploadAbortError(err) || signal?.aborted) throw createUploadAbortError();
+      // Auto-recover if transport threw 409 UploadHttpError with missingChunks
+      if (
+        err instanceof UploadHttpError &&
+        err.status === 409 &&
+        Array.isArray(err.missingChunks) &&
+        err.missingChunks.length > 0 &&
+        missingRecoveryRounds < 2
+      ) {
+        missingRecoveryRounds++;
+        const missingSet = new Set(err.missingChunks);
+        const presentIndices = Array.from({ length: totalChunks }, (_, idx) => idx).filter((idx) => !missingSet.has(idx));
+        const recoveryPlan = computeChunkPlan(file.size, chunkSize, presentIndices);
+        await uploadChunkIndices(recoveryPlan.missingIndices, recoveryPlan.completedBytes);
+        continue;
+      }
       if (!isRetryableUploadError(err)) throw err;
-      if (transport.isDocumentHidden() || !transport.isOnline()) {
+      if (!transport.isOnline() || transport.isDocumentHidden()) {
         onProgress?.(mapOverallProgressPct('assembling', 10, expectConversion), 'converting', {
           pct: mapOverallProgressPct('assembling', 10, expectConversion),
           phase: 'converting',
           stagePct: 10,
-          label: 'Paused in background — finishing upload on return…',
+          label: !transport.isOnline()
+            ? 'Waiting for internet to finish upload…'
+            : 'Backgrounded — finishing upload automatically…',
         });
-        await transport.waitForForegroundOrOnline(signal, 60_000);
+        await transport.waitForForegroundOrOnline(signal, 15_000);
         continue;
       }
       completeAttempt++;
@@ -647,8 +725,9 @@ export async function runResumableChunkedUpload(
     return immediateResult;
   }
 
-  // 5. Poll server background processing status (completely resilient to screen-off / tab switching!)
+  // 5. Poll server background processing status (adaptive fast first checks + resilient to screen-off / tab switching)
   let pollErrors = 0;
+  let pollAttempt = 0;
   while (true) {
     checkAborted();
     try {
@@ -686,15 +765,15 @@ export async function runResumableChunkedUpload(
         });
       }
 
-      // If backgrounded, wait until tab returns OR next poll (longer interval saves battery while server works)
-      const delay = transport.isDocumentHidden() ? Math.max(pollIntervalMs * 2, 2500) : pollIntervalMs;
+      const delay = computePollDelayMs(pollAttempt, transport.isDocumentHidden(), pollIntervalMs);
+      pollAttempt++;
       await transport.sleep(delay, signal);
     } catch (err) {
       if (isUploadAbortError(err) || signal?.aborted) throw createUploadAbortError();
       if (!isRetryableUploadError(err)) throw err;
 
-      if (transport.isDocumentHidden() || !transport.isOnline()) {
-        await transport.waitForForegroundOrOnline(signal, 60_000);
+      if (!transport.isOnline() || transport.isDocumentHidden()) {
+        await transport.waitForForegroundOrOnline(signal, 15_000);
         continue;
       }
       pollErrors++;

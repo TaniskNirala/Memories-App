@@ -167,12 +167,20 @@ function findAscii(haystack: Uint8Array, needle: string, fromIndex = 0): number 
   const nLen = needle.length;
   if (nLen === 0 || haystack.length < nLen) return -1;
   const first = needle.charCodeAt(0);
-  outer: for (let i = Math.max(0, fromIndex); i <= haystack.length - nLen; i++) {
-    if (haystack[i] !== first) continue;
+  let pos = Math.max(0, fromIndex);
+  const limit = haystack.length - nLen;
+  while (pos <= limit) {
+    const idx = haystack.indexOf(first, pos);
+    if (idx === -1 || idx > limit) return -1;
+    let matched = true;
     for (let j = 1; j < nLen; j++) {
-      if (haystack[i + j] !== needle.charCodeAt(j)) continue outer;
+      if (haystack[idx + j] !== needle.charCodeAt(j)) {
+        matched = false;
+        break;
+      }
     }
-    return i;
+    if (matched) return idx;
+    pos = idx + 1;
   }
   return -1;
 }

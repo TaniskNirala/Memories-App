@@ -62,7 +62,7 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function waitForBrowserResume(signal?: AbortSignal, maxWaitMs = 60_000): Promise<void> {
+function waitForBrowserResume(signal?: AbortSignal, maxWaitMs = 15_000): Promise<void> {
   if (signal?.aborted) return Promise.reject(createUploadAbortError());
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -74,6 +74,7 @@ function waitForBrowserResume(signal?: AbortSignal, maxWaitMs = 60_000): Promise
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', checkReady);
         window.removeEventListener('focus', checkReady);
+        window.removeEventListener('pageshow', checkReady);
       }
       signal?.removeEventListener('abort', onAbort);
     };
@@ -105,16 +106,19 @@ function waitForBrowserResume(signal?: AbortSignal, maxWaitMs = 60_000): Promise
     if (typeof window !== 'undefined') {
       window.addEventListener('online', checkReady);
       window.addEventListener('focus', checkReady);
+      window.addEventListener('pageshow', checkReady);
     }
     // Small tick in case browser already recovered
-    setTimeout(checkReady, 300);
+    setTimeout(checkReady, 200);
   });
 }
 
 /**
- * Browser XHR transport with a per-chunk stall watchdog:
- * If zero bytes move for `stallTimeoutMs` (default 22s), aborts the hung socket and throws
- * `UploadStallError` so the resumable engine immediately reconnects on a fresh TCP stream.
+ * Browser XHR transport with a foreground-aware per-chunk stall watchdog:
+ * If zero bytes move for `stallTimeoutMs` (default 22s) while the page is visible, aborts the
+ * hung socket and throws `UploadStallError` so the resumable engine reconnects on a fresh stream.
+ * While backgrounded (`visibilityState === 'hidden'`), browser timer throttling is ignored so
+ * healthy background transfers are never aborted by a spurious watchdog fire.
  */
 function putBinaryWithStallWatchdog(
   url: string,
@@ -134,8 +138,16 @@ function putBinaryWithStallWatchdog(
     let lastActivity = Date.now();
     let lastLoaded = 0;
 
+    const onVisibilityChange = () => {
+      // Give a fresh stall window whenever switching back to the app/tab
+      lastActivity = Date.now();
+    };
+
     const cleanup = () => {
       clearInterval(watchdog);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
       signal?.removeEventListener('abort', onExternalAbort);
     };
 
@@ -160,9 +172,17 @@ function putBinaryWithStallWatchdog(
       finishReject(createUploadAbortError());
     };
 
-    // Stall watchdog catches half-open TCP sockets & stuck 1% mobile uploads
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    // Stall watchdog catches half-open TCP sockets & stuck 1% mobile uploads without killing background tabs
     const watchdog = setInterval(() => {
       if (settled) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        lastActivity = Date.now();
+        return;
+      }
       if (Date.now() - lastActivity >= stallTimeoutMs) {
         try {
           xhr.abort();
@@ -305,6 +325,9 @@ function createBrowserResumableTransport(): ResumableUploadTransport {
         0
       );
       const data = await res.json().catch(() => ({}));
+      if (res.status === 409 && Array.isArray(data.missingChunks) && data.missingChunks.length > 0) {
+        return { status: 'incomplete', missingChunks: data.missingChunks };
+      }
       if (!res.ok) {
         throw new UploadHttpError(data.error || `Finalization failed (${res.status})`, res.status);
       }
@@ -387,6 +410,10 @@ export async function uploadResumableMedia(
     if (isUploadAbortError(err)) {
       // Keep savedSessionId on cancel so tapping Retry immediately resumes from uploaded chunks!
       throw err;
+    }
+    if (err instanceof UploadHttpError && err.status === 404) {
+      // Session expired or vanished on server; clear cached ID so next Retry starts fresh
+      clearSavedSessionId(fingerprint);
     }
     throw err;
   }

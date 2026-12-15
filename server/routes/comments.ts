@@ -3,31 +3,46 @@ import crypto from 'crypto';
 import { queryOne, queryAll, run } from '../db.ts';
 import { AuthenticatedRequest, requireApproved } from '../middleware/auth.ts';
 import { avatarUrlFor } from '../security/avatars.ts';
+import {
+  buildCommentNotificationLink,
+  isUserInGroup,
+  normalizeCommentTargetType,
+  resolveCommentTargetAccess,
+} from '../security/commentAccess.ts';
 import type { Row } from '../rows.ts';
 
 export const commentsRouter = Router();
 commentsRouter.use(requireApproved);
 
-// Helper to check membership
-function isUserInGroup(userId: string, groupId: string, userRole: string): boolean {
-  if (userRole === 'admin') return true;
-  const member = queryOne('SELECT user_id FROM group_members WHERE group_id = ? AND user_id = ?', [groupId, userId]);
-  return Boolean(member);
-}
-
-// Get comments for a post/album within a specific group placement
+// Get comments for a post, album, or individual post file within a specific group placement
 // "comments belong to a post IN ONE GROUP (placement), so a chat in a group of two stays private to those two."
 commentsRouter.get('/', (req: AuthenticatedRequest, res) => {
-  const { targetType = 'post', targetId, groupId } = req.query as { targetType?: string; targetId?: string; groupId?: string };
+  const { targetType: rawTargetType = 'post', targetId, groupId } = req.query as {
+    targetType?: string;
+    targetId?: string;
+    groupId?: string;
+  };
   const userId = req.user!.id;
   const userRole = req.user!.role;
+
+  const targetType = normalizeCommentTargetType(rawTargetType);
+  if (!targetType) {
+    return res.status(400).json({ error: 'Invalid targetType' });
+  }
 
   if (!targetId || !groupId) {
     return res.status(400).json({ error: 'targetId and groupId are required' });
   }
 
-  if (!isUserInGroup(userId, groupId, userRole)) {
-    return res.status(403).json({ error: 'You are not a member of this circle' });
+  const access = resolveCommentTargetAccess({
+    userId,
+    userRole,
+    targetType,
+    targetId,
+    groupId,
+  });
+  if (!access.ok) {
+    return res.status(access.status).json({ error: access.error });
   }
 
   const comments = queryAll<Row>(
@@ -70,18 +85,43 @@ commentsRouter.get('/', (req: AuthenticatedRequest, res) => {
   res.json({ comments: formatted });
 });
 
-// Post comment within a specific group placement
+// Post comment within a specific group placement (for a whole post, album, or individual post file)
 commentsRouter.post('/', (req: AuthenticatedRequest, res) => {
-  const { targetType = 'post', targetId, groupId, text, parentId } = req.body;
+  const { targetType: rawTargetType = 'post', targetId, groupId, text, parentId } = req.body || {};
   const userId = req.user!.id;
   const userRole = req.user!.role;
 
-  if (!targetId || !groupId || !text || !text.trim()) {
+  const targetType = normalizeCommentTargetType(rawTargetType);
+  if (!targetType) {
+    return res.status(400).json({ error: 'Invalid targetType' });
+  }
+
+  if (!targetId || !groupId || typeof text !== 'string' || !text.trim()) {
     return res.status(400).json({ error: 'targetId, groupId and text are required' });
   }
 
-  if (!isUserInGroup(userId, groupId, userRole)) {
-    return res.status(403).json({ error: 'You are not a member of this circle' });
+  const access = resolveCommentTargetAccess({
+    userId,
+    userRole,
+    targetType,
+    targetId,
+    groupId,
+    requirePlacementForPost: true,
+  });
+  if (!access.ok) {
+    return res.status(access.status).json({ error: access.error });
+  }
+
+  let safeParentId: string | null = null;
+  if (parentId) {
+    const parent = queryOne<Row>(
+      'SELECT id FROM comments WHERE id = ? AND target_type = ? AND target_id = ? AND group_id = ?',
+      [parentId, targetType, targetId, groupId]
+    );
+    if (!parent) {
+      return res.status(400).json({ error: 'Parent comment does not belong to this thread' });
+    }
+    safeParentId = String(parent.id);
   }
 
   const commentId = crypto.randomUUID();
@@ -91,8 +131,17 @@ commentsRouter.post('/', (req: AuthenticatedRequest, res) => {
   run(
     `INSERT INTO comments (id, target_type, target_id, group_id, author_id, text, parent_id, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [commentId, targetType, targetId, groupId, userId, cleanText, parentId || null, now]
+    [commentId, targetType, targetId, groupId, userId, cleanText, safeParentId, now]
   );
+
+  const notificationLink = buildCommentNotificationLink({
+    targetType,
+    targetId,
+    groupId,
+    commentId,
+    postId: access.postId,
+  });
+  const photoSuffix = targetType === 'file' ? ` on Photo #${(access.fileIndex ?? 0) + 1}` : '';
 
   // Parse @mentions
   // "Typing @ suggests only usernames of members of that group. Mentions create notifications."
@@ -144,8 +193,8 @@ commentsRouter.post('/', (req: AuthenticatedRequest, res) => {
             targetUser.id,
             'mention',
             'New Mention',
-            `@${req.user!.username} ${tagsEveryone ? 'tagged everyone' : 'mentioned you'} in "${group?.name || 'circle'}": "${cleanText.slice(0, 50)}..."`,
-            `/${targetType}/${targetId}?group=${groupId}&comment=${commentId}`,
+            `@${req.user!.username} ${tagsEveryone ? 'tagged everyone' : 'mentioned you'}${photoSuffix} in "${group?.name || 'circle'}": "${cleanText.slice(0, 50)}..."`,
+            notificationLink,
             now,
           ]
         );
@@ -154,23 +203,22 @@ commentsRouter.post('/', (req: AuthenticatedRequest, res) => {
   }
 
   // Also notify post owner if they are not the author
-  if (targetType === 'post') {
-    const post = queryOne<Row>('SELECT owner_id FROM posts WHERE id = ?', [targetId]);
-    if (post && post.owner_id !== userId) {
-      run(
-        `INSERT INTO notifications (id, user_id, type, title, body, link, read, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
-        [
-          crypto.randomUUID(),
-          post.owner_id,
-          'comment',
-          'New Comment',
-          `@${req.user!.username} commented on your memory: "${cleanText.slice(0, 50)}..."`,
-          `/post/${targetId}?group=${groupId}&comment=${commentId}`,
-          now,
-        ]
-      );
-    }
+  if ((targetType === 'post' || targetType === 'file') && access.ownerId && access.ownerId !== userId) {
+    run(
+      `INSERT INTO notifications (id, user_id, type, title, body, link, read, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+      [
+        crypto.randomUUID(),
+        access.ownerId,
+        'comment',
+        'New Comment',
+        targetType === 'file'
+          ? `@${req.user!.username} commented on Photo #${(access.fileIndex ?? 0) + 1} of your memory: "${cleanText.slice(0, 50)}..."`
+          : `@${req.user!.username} commented on your memory: "${cleanText.slice(0, 50)}..."`,
+        notificationLink,
+        now,
+      ]
+    );
   }
 
   res.status(201).json({ success: true, commentId });
@@ -180,14 +228,18 @@ commentsRouter.post('/', (req: AuthenticatedRequest, res) => {
 commentsRouter.patch('/:id', (req: AuthenticatedRequest, res) => {
   const commentId = req.params.id;
   const userId = req.user!.id;
-  const { text } = req.body;
+  const userRole = req.user!.role;
+  const { text } = req.body || {};
 
-  if (!text || !text.trim()) {
+  if (typeof text !== 'string' || !text.trim()) {
     return res.status(400).json({ error: 'Comment text required' });
   }
 
   const comment = queryOne<Row>('SELECT * FROM comments WHERE id = ?', [commentId]);
   if (!comment) return res.status(404).json({ error: 'Comment not found' });
+  if (!isUserInGroup(userId, String(comment.group_id), userRole)) {
+    return res.status(403).json({ error: 'You are not a member of this circle' });
+  }
   if (comment.author_id !== userId) {
     return res.status(403).json({ error: 'You can only edit your own comments' });
   }
@@ -208,6 +260,10 @@ commentsRouter.delete('/:id', (req: AuthenticatedRequest, res) => {
   const comment = queryOne<Row>('SELECT * FROM comments WHERE id = ?', [commentId]);
   if (!comment) return res.status(404).json({ error: 'Comment not found' });
   if (comment.deleted_at) return res.json({ success: true });
+
+  if (!isUserInGroup(userId, String(comment.group_id), userRole)) {
+    return res.status(403).json({ error: 'You are not a member of this circle' });
+  }
 
   if (comment.author_id !== userId && userRole !== 'admin') {
     return res.status(403).json({ error: 'You can only delete your own comments' });

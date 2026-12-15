@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  chooseFileQueueConcurrency,
   collectCompletedFiles,
   createUploadAbortError,
   getQueueStats,
@@ -169,4 +170,28 @@ test('status predicates and inferMediaFileType handle all media types', () => {
   assert.equal(inferMediaFileType('video/mp4'), 'video');
   assert.equal(inferMediaFileType('audio/mpeg'), 'audio');
   assert.equal(inferMediaFileType('image/png'), 'photo');
+});
+
+test('chooseFileQueueConcurrency scales up for photo batches and protects bandwidth for heavy videos', () => {
+  const photos = Array.from({ length: 6 }, () => ({
+    file: { size: 3 * 1024 * 1024, type: 'image/jpeg' },
+  }));
+  assert.equal(chooseFileQueueConcurrency(photos), 4);
+
+  const mixed = [
+    { file: { size: 4 * 1024 * 1024, type: 'image/jpeg' } },
+    { file: { size: 10 * 1024 * 1024, type: 'video/mp4' } },
+    { file: { size: 3 * 1024 * 1024, type: 'image/jpeg' } },
+    { file: { size: 12 * 1024 * 1024, type: 'video/mp4' } },
+  ];
+  assert.equal(chooseFileQueueConcurrency(mixed), 3);
+  assert.equal(chooseFileQueueConcurrency(mixed.slice(0, 2)), 2);
+
+  const heavyVideo = [
+    { file: { size: 3 * 1024 * 1024, type: 'image/jpeg' } },
+    { file: { size: 55 * 1024 * 1024, type: 'video/mp4' } },
+    { file: { size: 65 * 1024 * 1024, type: 'video/quicktime' } },
+  ];
+  assert.equal(chooseFileQueueConcurrency(heavyVideo), 2);
+  assert.equal(chooseFileQueueConcurrency([photos[0]]), 1);
 });

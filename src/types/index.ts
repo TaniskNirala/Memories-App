@@ -58,6 +58,7 @@ export interface PostFile {
   /** True when the backing Telegram message was deleted from the channel */
   tgDeleted?: boolean;
   tgDeletedAt?: string | null;
+  commentsCount?: number;
 }
 
 export interface PostPlacement {
@@ -95,6 +96,7 @@ export interface SinglePostFeedItem {
   placements: PostPlacement[];
   activeGroupId?: string;
   commentsCount: number;
+  memoryCommentsCount?: number;
   reactions: ReactionSummary[];
   isLockedPlaceholder?: boolean;
   lockedReason?: string;

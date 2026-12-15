@@ -73,6 +73,7 @@ export class UploadSessionManager {
   private readonly baseDir: string;
   private readonly sessions = new Map<string, UploadSessionMeta>();
   private readonly activeFinalizations = new Map<string, Promise<void>>();
+  private readonly metaFlushTimers = new Map<string, NodeJS.Timeout>();
   private reaperTimer: NodeJS.Timeout | null = null;
 
   constructor(baseDir?: string) {
@@ -145,6 +146,11 @@ export class UploadSessionManager {
   }
 
   private persistMeta(meta: UploadSessionMeta): void {
+    const pendingTimer = this.metaFlushTimers.get(meta.id);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.metaFlushTimers.delete(meta.id);
+    }
     const dir = this.getSessionDir(meta.id);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
@@ -153,6 +159,26 @@ export class UploadSessionManager {
     const tmpPath = `${metaPath}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(meta));
     fs.renameSync(tmpPath, metaPath);
+  }
+
+  private schedulePersistMeta(meta: UploadSessionMeta): void {
+    if (this.metaFlushTimers.has(meta.id)) return;
+    const timer = setTimeout(() => {
+      this.metaFlushTimers.delete(meta.id);
+      if (!this.sessions.has(meta.id)) return;
+      const dir = this.getSessionDir(meta.id);
+      const metaPath = this.getMetaPath(meta.id);
+      const tmpPath = `${metaPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      void fs.promises
+        .mkdir(dir, { recursive: true })
+        .then(() => fs.promises.writeFile(tmpPath, JSON.stringify(meta)))
+        .then(() => fs.promises.rename(tmpPath, metaPath))
+        .catch(() => {
+          fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+        });
+    }, 350);
+    timer.unref?.();
+    this.metaFlushTimers.set(meta.id, timer);
   }
 
   private loadMetaFromDisk(sessionId: string): UploadSessionMeta | null {
@@ -259,6 +285,41 @@ export class UploadSessionManager {
     if (chunkIndex < meta.totalChunks - 1) return meta.chunkSize;
     const remainder = meta.fileSize - chunkIndex * meta.chunkSize;
     return remainder > 0 ? remainder : meta.chunkSize;
+  }
+
+  public async writeChunkBufferAsync(
+    sessionId: string,
+    userId: string,
+    chunkIndex: number,
+    data: Buffer
+  ): Promise<UploadSessionMeta> {
+    const meta = this.getSession(sessionId, userId);
+    if (!meta) throw new Error('Upload session not found');
+    if (meta.status !== 'uploading') {
+      throw new Error(`Cannot upload chunks while session is ${meta.status}`);
+    }
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= meta.totalChunks) {
+      throw new Error('Chunk index out of range');
+    }
+
+    const expected = this.expectedChunkBytes(meta, chunkIndex);
+    if (data.length !== expected) {
+      throw new Error(`Chunk ${chunkIndex} size mismatch (expected ${expected} bytes, got ${data.length})`);
+    }
+
+    const target = this.getChunkPath(meta.id, chunkIndex);
+    const tmp = `${target}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    await fs.promises.writeFile(tmp, data);
+    await fs.promises.rename(tmp, target);
+
+    if (!meta.receivedChunks.includes(chunkIndex)) {
+      meta.receivedChunks.push(chunkIndex);
+      meta.receivedChunks.sort((a, b) => a - b);
+    }
+    meta.updatedAt = Date.now();
+    // Since loadMetaFromDisk scans `.part` files on disk, coalescing meta.json writes keeps chunk I/O fast & non-blocking
+    this.schedulePersistMeta(meta);
+    return meta;
   }
 
   public writeChunkBuffer(
@@ -461,9 +522,30 @@ export class UploadSessionManager {
     return true;
   }
 
+  /**
+   * Waits up to `timeoutMs` for an active finalization task so quick photo/clip uploads
+   * return 200 `{ status: 'done', result }` right from `/complete` with zero status-polling round trips.
+   */
+  public async waitForFinalization(sessionId: string, timeoutMs = 600): Promise<void> {
+    const task = this.activeFinalizations.get(sessionId);
+    if (!task) return;
+    await Promise.race([
+      task.catch(() => {}),
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, timeoutMs);
+        t.unref?.();
+      }),
+    ]);
+  }
+
   public deleteSession(sessionId: string, userId: string): boolean {
     const meta = this.getSession(sessionId, userId);
     if (!meta) return false;
+    const pendingTimer = this.metaFlushTimers.get(meta.id);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      this.metaFlushTimers.delete(meta.id);
+    }
     this.sessions.delete(meta.id);
     try {
       const dir = this.getSessionDir(meta.id);

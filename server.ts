@@ -129,6 +129,7 @@ export async function createApp(options: CreateAppOptions = {}) {
   // "success", the data is already permanently stored.
   app.use((req, res, next) => {
     if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+    if (req.path.startsWith('/api/posts/upload-sessions/')) return next();
     const originalEnd = res.end.bind(res) as (...args: any[]) => any;
     const failedBefore = getWriteStats().failedWrites;
     (res as any).end = (...args: any[]) => {

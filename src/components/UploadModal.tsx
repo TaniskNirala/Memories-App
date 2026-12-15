@@ -42,6 +42,7 @@ import {
   saveCompletedMeta,
 } from '../utils/resumableUpload.ts';
 import {
+  chooseFileQueueConcurrency,
   collectCompletedFiles,
   getQueueStats,
   inferMediaFileType,
@@ -91,6 +92,8 @@ interface QueuedFile {
   liveVideoFile?: File;
   /** True when the JPEG contains an embedded Android/Samsung Motion Photo video */
   isMotionPhoto?: boolean;
+  /** Avoids scanning the JPEG tail a second time inside startUpload */
+  motionChecked?: boolean;
 }
 
 function getQueueItemFingerprint(item: { file: File; liveVideoFile?: File }): string {
@@ -355,7 +358,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         id: crypto.randomUUID(),
         file: f,
         liveVideoFile,
-        previewUrl: serverPreview ? '' : URL.createObjectURL(f),
+        previewUrl: serverPreview || f.type.startsWith('video/') ? '' : URL.createObjectURL(f),
         status: cachedMeta ? ('done' as const) : ('pending' as const),
         progress: cachedMeta ? 100 : 0,
         mainStorageKey: cachedMeta?.storageKey,
@@ -364,7 +367,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         width: cachedMeta?.width,
         height: cachedMeta?.height,
         needsConversion: willNeedServerConversion(f) || Boolean(liveVideoFile && willNeedServerConversion(liveVideoFile)),
-        previewPending: serverPreview,
+        previewPending: serverPreview || f.type.startsWith('video/'),
         hasImagePreview: f.type.startsWith('image/') && !serverPreview,
       };
     });
@@ -376,17 +379,17 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     for (const qItem of newFiles) {
       if (qItem.file.type.startsWith('video/')) {
         extractVideoThumbnail(qItem.file).then((thumb) => {
-          if (!thumb) return;
           setQueueSynced((prev) =>
             prev.map((item) =>
               item.id === qItem.id
                 ? {
                     ...item,
-                    previewUrl: thumb.previewUrl,
-                    thumbBlob: thumb.thumbBlob,
-                    width: thumb.width,
-                    height: thumb.height,
-                    hasImagePreview: true,
+                    previewUrl: thumb ? thumb.previewUrl : item.previewUrl,
+                    thumbBlob: thumb ? thumb.thumbBlob : item.thumbBlob,
+                    width: thumb ? thumb.width : item.width,
+                    height: thumb ? thumb.height : item.height,
+                    hasImagePreview: Boolean(thumb),
+                    previewPending: false,
                   }
                 : item
             )
@@ -411,10 +414,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
       if (!qItem.liveVideoFile && qItem.file.type.startsWith('image/')) {
         detectMotionPhotoFile(qItem.file).then((isMotion) => {
-          if (!isMotion) return;
           setQueueSynced((prev) =>
             prev.map((item) =>
-              item.id === qItem.id ? { ...item, isMotionPhoto: true } : item
+              item.id === qItem.id
+                ? { ...item, motionChecked: true, isMotionPhoto: item.isMotionPhoto || isMotion }
+                : item
             )
           );
         });
@@ -735,7 +739,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
       // Prepare & upload per worker so file #1 starts transferring immediately instead of waiting on all thumbnails/resizes
       if (!batchCanceledRef.current) {
-        const concurrency = 2;
+        const queuedForRun = nextQueue.filter((it) => targetIds.has(it.id));
+        const concurrency = chooseFileQueueConcurrency(queuedForRun);
         let currentIndex = 0;
 
         const uploadWorker = async () => {
@@ -750,11 +755,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               updateItem(id, { status: 'resizing', progress: 0, error: undefined, stageLabel: 'Preparing file…' });
               try {
                 if (item.file.type.startsWith('image/')) {
-                  // Ensure Motion Photo detection finishes before deciding whether to resize the JPEG
+                  // Ensure Motion Photo detection finishes once before deciding whether to resize the JPEG
                   let isMotion = Boolean(item.isMotionPhoto);
-                  if (!isMotion && !item.liveVideoFile) {
+                  if (!isMotion && !item.liveVideoFile && !item.motionChecked) {
                     isMotion = await detectMotionPhotoFile(item.file);
-                    if (isMotion) updateItem(id, { isMotionPhoto: true });
+                    updateItem(id, { motionChecked: true, ...(isMotion ? { isMotionPhoto: true } : {}) });
                   }
                   const { mainBlob, thumbBlob, width, height } = await resizeImage(item.file, {
                     preserveOriginalMain: isMotion,
@@ -1143,7 +1148,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                       </div>
                       {!isPublishing && (
                         <p className="text-[10.5px] text-[var(--text-muted)] leading-snug">
-                          Resumable upload · progress is saved automatically if your screen locks or connection drops.
+                          Background-ready upload · keeps running when switching tabs and resumes automatically if your connection drops.
                         </p>
                       )}
                     </div>
@@ -1229,14 +1234,6 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                           <Music className="w-6 h-6" />
                           <span className="text-[9px] font-mono text-white/80 line-clamp-1">{item.file.name}</span>
                         </div>
-                      ) : item.file.type.startsWith('video/') && !item.hasImagePreview && !item.needsConversion ? (
-                        <video
-                          src={item.previewUrl}
-                          muted
-                          playsInline
-                          preload="metadata"
-                          className="w-full h-full object-cover"
-                        />
                       ) : item.hasImagePreview && item.previewUrl ? (
                         <img
                           src={item.previewUrl}
@@ -1249,6 +1246,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                             <>
                               <RefreshCw className="w-4 h-4 animate-spin text-amber-400" />
                               <span className="text-[9px] font-mono text-white/80">Previewing {extLabel}…</span>
+                            </>
+                          ) : item.file.type.startsWith('video/') ? (
+                            <>
+                              <Play className="w-5 h-5 text-amber-400" />
+                              <span className="text-[10px] font-mono font-bold text-white">{extLabel}</span>
+                              <span className="text-[8.5px] text-white/70 line-clamp-1">
+                                {item.needsConversion ? 'Auto-convert' : item.file.name}
+                              </span>
                             </>
                           ) : (
                             <>

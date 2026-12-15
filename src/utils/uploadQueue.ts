@@ -224,3 +224,32 @@ export function inferMediaFileType(mimeType: string, serverFileType?: string): '
   if (mimeType.startsWith('audio/')) return 'audio';
   return 'photo';
 }
+
+const MB_BYTES = 1024 * 1024;
+
+/**
+ * Picks optimal simultaneous file workers for the queue:
+ * - Photo/small-clip batches upload 4 files in parallel (vastly faster multi-photo memories).
+ * - Heavy video batches (> 40 MB) run 2 files in parallel so each video keeps parallel chunk streams saturated.
+ */
+export function chooseFileQueueConcurrency(
+  items: ReadonlyArray<{ file?: { size?: number; type?: string } }>
+): number {
+  if (!items || items.length <= 1) return 1;
+  let hasHeavyVideo = false;
+  let hasMediumFile = false;
+  for (const item of items) {
+    const size = item.file?.size || 0;
+    const isVideo = Boolean(item.file?.type?.startsWith('video/'));
+    if (size >= 40 * MB_BYTES || (isVideo && size >= 16 * MB_BYTES)) {
+      hasHeavyVideo = true;
+      break;
+    }
+    if (size > 8 * MB_BYTES || isVideo) {
+      hasMediumFile = true;
+    }
+  }
+  if (hasHeavyVideo) return Math.min(2, items.length);
+  if (hasMediumFile) return Math.min(3, items.length);
+  return Math.min(4, items.length);
+}

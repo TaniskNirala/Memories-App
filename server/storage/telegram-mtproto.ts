@@ -321,40 +321,60 @@ export class TelegramMtprotoClient {
       throw new Error('Telegram MTProto lane is not configured');
     }
 
-    const peer = await this.ensureConnected();
-    const customFile = new CustomFile(safeName, fileSize, filePath);
+    const maxAttempts = 2;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const peer = await this.ensureConnected();
+        const customFile = new CustomFile(safeName, fileSize, filePath);
 
-    const tgFile = await this.client.uploadFile({
-      file: customFile,
-      workers: 8,
-      onProgress: (pct: number) => {
-        if (onProgress) {
-          onProgress(Math.min(99, Math.max(0, Math.round(pct * 100))));
+        const tgFile = await this.client.uploadFile({
+          file: customFile,
+          workers: 8,
+          onProgress: (pct: number) => {
+            if (onProgress) {
+              onProgress(Math.min(99, Math.max(0, Math.round(pct * 100))));
+            }
+          },
+        });
+
+        const message: any = await this.client.sendFile(peer, {
+          file: tgFile,
+          forceDocument: true,
+          caption: safeName,
+        });
+
+        const msgId = Number(message?.id);
+        if (!msgId || Number.isNaN(msgId)) {
+          throw new Error('Telegram MTProto upload succeeded but did not return a message ID');
         }
-      },
-    });
 
-    const message: any = await this.client.sendFile(peer, {
-      file: tgFile,
-      forceDocument: true,
-      caption: safeName,
-    });
+        // Pre-populate docCache immediately if document returned
+        if (message?.media?.document) {
+          this.cacheSet(msgId, message.media.document);
+        }
 
-    const msgId = Number(message?.id);
-    if (!msgId || Number.isNaN(msgId)) {
-      throw new Error('Telegram MTProto upload succeeded but did not return a message ID');
+        if (onProgress) onProgress(100);
+        return {
+          msgId,
+          storageKey: `tgmsg:${msgId}/${safeName}`,
+        };
+      } catch (err: any) {
+        lastErr = err;
+        const msg = String(err?.message || err || '');
+        const isConfigError =
+          msg.includes('Could not resolve Telegram channel') ||
+          msg.includes('CHANNEL_INVALID') ||
+          msg.includes('CHAT_WRITE_FORBIDDEN');
+        if (attempt >= maxAttempts || isConfigError) {
+          throw err;
+        }
+        console.warn(`⚠️ [Telegram MTProto] Upload attempt ${attempt} failed (${msg}); reconnecting and retrying…`);
+        await this.hardReconnect().catch(() => {});
+      }
     }
 
-    // Pre-populate docCache immediately if document returned
-    if (message?.media?.document) {
-      this.cacheSet(msgId, message.media.document);
-    }
-
-    if (onProgress) onProgress(100);
-    return {
-      msgId,
-      storageKey: `tgmsg:${msgId}/${safeName}`,
-    };
+    throw lastErr instanceof Error ? lastErr : new Error('Telegram MTProto upload failed');
   }
 
   private async uploadViaExternalServer(

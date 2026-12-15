@@ -27,16 +27,16 @@ const EXT_MIME: Record<string, string> = {
   tga: 'image/x-tga', ppm: 'image/x-portable-pixmap', pgm: 'image/x-portable-graymap', pbm: 'image/x-portable-bitmap',
 
   // Video
-  mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm',
-  mkv: 'video/x-matroska', '3gp': 'video/3gpp', '3g2': 'video/3gpp2', avi: 'video/x-msvideo',
+  mp4: 'video/mp4', m4v: 'video/mp4', mp4v: 'video/mp4', mov: 'video/quicktime', qt: 'video/quicktime', webm: 'video/webm',
+  mkv: 'video/x-matroska', '3gp': 'video/3gpp', '3gpp': 'video/3gpp', '3g2': 'video/3gpp2', avi: 'video/x-msvideo',
   wmv: 'video/x-ms-wmv', flv: 'video/x-flv', f4v: 'video/x-f4v',
-  mpg: 'video/mpeg', mpeg: 'video/mpeg', mpe: 'video/mpeg',
-  ts: 'video/mp2t', mts: 'video/mp2t', m2ts: 'video/mp2t', ogv: 'video/ogg',
+  mpg: 'video/mpeg', mpeg: 'video/mpeg', mpe: 'video/mpeg', m2v: 'video/mpeg', mod: 'video/mpeg',
+  ts: 'video/mp2t', mts: 'video/mp2t', m2ts: 'video/mp2t', tod: 'video/mp2t', ogv: 'video/ogg', ogm: 'video/ogg',
   vob: 'video/dvd', asf: 'video/x-ms-asf', divx: 'video/x-divx', rmvb: 'video/vnd.rn-realvideo',
   hevc: 'video/hevc', h265: 'video/hevc',
 
   // Audio
-  mp3: 'audio/mpeg', m4a: 'audio/mp4', aac: 'audio/aac', wav: 'audio/wav',
+  mp3: 'audio/mpeg', m4a: 'audio/mp4', m4b: 'audio/mp4', aac: 'audio/aac', wav: 'audio/wav',
   ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
   amr: 'audio/amr', wma: 'audio/x-ms-wma', aiff: 'audio/aiff', aif: 'audio/aiff',
   caf: 'audio/x-caf', alac: 'audio/mp4', mka: 'audio/x-matroska',
@@ -44,13 +44,13 @@ const EXT_MIME: Record<string, string> = {
 
 /** Accept string for file pickers covering every supported image, RAW, video, and audio format. */
 export const ALL_MEDIA_ACCEPT =
-  'image/*,video/*,audio/*,.heic,.heif,.hif,.heics,.heifs,.tif,.tiff,.bmp,.avif,.dng,.cr2,.cr3,.nef,.arw,.orf,.rw2,.raf,.srw,.pef,.psd,.jp2,.j2k,.jxl,.mkv,.avi,.mov,.wmv,.flv,.f4v,.3gp,.3g2,.mpg,.mpeg,.ts,.mts,.m2ts,.ogv,.vob,.asf,.hevc,.h265,.amr,.wma,.aiff,.aif,.caf,.flac,.opus,.m4a,.ogg';
+  'image/*,video/*,audio/*,.heic,.heif,.hif,.heics,.heifs,.tif,.tiff,.bmp,.avif,.dng,.cr2,.cr3,.nef,.arw,.orf,.rw2,.raf,.srw,.pef,.psd,.jp2,.j2k,.jxl,.mkv,.avi,.mov,.qt,.wmv,.flv,.f4v,.3gp,.3gpp,.3g2,.mpg,.mpeg,.m2v,.ts,.mts,.m2ts,.ogv,.ogm,.vob,.asf,.hevc,.h265,.mp4v,.mod,.tod,.amr,.wma,.aiff,.aif,.caf,.flac,.opus,.m4a,.m4b,.ogg';
 
 /** Image types every modern browser can draw natively. */
 const WEB_SAFE_IMAGES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif']);
 
 const NON_WEB_VIDEO_EXTS = new Set([
-  'mov', 'mkv', 'avi', 'wmv', 'flv', 'f4v', '3gp', '3g2', 'mpg', 'mpeg', 'mpe', 'ts', 'mts', 'm2ts', 'ogv', 'vob', 'asf', 'divx', 'rmvb', 'hevc', 'h265',
+  'mov', 'qt', 'mkv', 'avi', 'wmv', 'flv', 'f4v', '3gp', '3gpp', '3g2', 'mpg', 'mpeg', 'mpe', 'm2v', 'ts', 'mts', 'm2ts', 'ogv', 'ogm', 'vob', 'asf', 'divx', 'rmvb', 'hevc', 'h265', 'mod', 'tod', 'mp4v',
 ]);
 
 const NON_WEB_AUDIO_EXTS = new Set(['amr', 'wma', 'aiff', 'aif', 'caf', 'mka']);
@@ -60,9 +60,9 @@ export function extOf(name: string): string {
   return m ? m[1].toLowerCase() : '';
 }
 
-/** Best-guess MIME type, filling in what the browser left blank. */
+/** Best-guess MIME type, filling in what the browser left blank and stripping MIME parameters. */
 export function guessMime(file: File): string {
-  const t = (file.type || '').toLowerCase();
+  const t = (file.type || '').split(';')[0].trim().toLowerCase();
   if (t && t !== 'application/octet-stream') return t;
   return EXT_MIME[extOf(file.name)] || '';
 }
@@ -126,7 +126,7 @@ export function withCompatParam(url: string): string {
 /** Returns true if a URL already points at a non-web format that the server converts on the fly. */
 export function isNonWebMediaUrl(url: string | undefined): boolean {
   if (!url) return false;
-  return /\.(heic|heif|hif|tif|tiff|bmp|dng|cr2|cr3|nef|arw|orf|rw2|raf|psd|jp2|jxl|mkv|avi|wmv|flv|3gp|3g2|mpg|mpeg|ts|mts|m2ts|ogv|vob|asf|hevc|h265|amr|wma|aiff|aif|caf)([?&#]|$)/i.test(
+  return /\.(heic|heif|hif|tif|tiff|bmp|dng|cr2|cr3|nef|arw|orf|rw2|raf|psd|jp2|jxl|mkv|avi|wmv|flv|3gp|3gpp|3g2|mpg|mpeg|m2v|ts|mts|m2ts|ogv|ogm|vob|asf|hevc|h265|qt|mod|tod|mp4v|amr|wma|aiff|aif|caf)([?&#]|$)/i.test(
     decodeURIComponent(url)
   );
 }

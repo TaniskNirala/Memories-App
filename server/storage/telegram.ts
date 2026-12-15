@@ -397,6 +397,7 @@ export class TelegramStorageAdapter implements StorageAdapter {
         const res = await fetch(`${this.botApiBase}/bot${this.botToken}/sendDocument`, {
           method: 'POST',
           body: formData,
+          signal: AbortSignal.timeout(120_000),
         });
 
         const json: any = await res.json().catch(() => ({}));

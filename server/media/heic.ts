@@ -19,16 +19,23 @@ import { logger, errMessage } from '../logger.ts';
 const HEIC_EXT_RE = /\.(heic|heif|hif|heics|heifs)$/i;
 const NON_WEB_IMAGE_EXT_RE = /\.(heic|heif|hif|heics|heifs|tif|tiff|bmp|dng|cr2|cr3|nef|arw|orf|rw2|raf|srw|pef|psd|jp2|j2k|jxl|tga|ppm|pgm|pbm)$/i;
 const IMAGE_EXT_RE = /\.(jpe?g|jfif|jpe|png|webp|gif|avif|ico|heic|heif|hif|heics|heifs|tif|tiff|bmp|dng|cr2|cr3|nef|arw|orf|rw2|raf|srw|pef|psd|jp2|j2k|jxl|tga|ppm|pgm|pbm)$/i;
-const NON_WEB_VIDEO_EXT_RE = /\.(mkv|avi|wmv|flv|f4v|3gp|3g2|mpg|mpeg|mpe|ts|mts|m2ts|ogv|vob|asf|divx|rmvb|hevc|h265)$/i;
-const VIDEO_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|avi|wmv|flv|f4v|3gp|3g2|mpg|mpeg|mpe|ts|mts|m2ts|ogv|vob|asf|divx|rmvb|hevc|h265)$/i;
+const NON_WEB_VIDEO_EXT_RE = /\.(mkv|avi|wmv|flv|f4v|3gp|3gpp|3g2|mpg|mpeg|mpe|m2v|ts|mts|m2ts|ogv|ogm|vob|asf|divx|rmvb|hevc|h265|qt|mod|tod|mp4v)$/i;
+const VIDEO_EXT_RE = /\.(mp4|m4v|mov|qt|webm|mkv|avi|wmv|flv|f4v|3gp|3gpp|3g2|mpg|mpeg|mpe|m2v|ts|mts|m2ts|ogv|ogm|vob|asf|divx|rmvb|hevc|h265|mod|tod|mp4v)$/i;
 const NON_WEB_AUDIO_EXT_RE = /\.(amr|wma|aiff|aif|caf|mka)$/i;
-const AUDIO_EXT_RE = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac|amr|wma|aiff|aif|caf|alac|mka)$/i;
+const AUDIO_EXT_RE = /\.(mp3|m4a|m4b|aac|wav|ogg|oga|opus|flac|amr|wma|aiff|aif|caf|alac|mka)$/i;
 
 const CACHE_DIR = path.resolve(process.cwd(), 'uploads', 'media-cache');
 const LEGACY_HEIC_CACHE_DIR = path.resolve(process.cwd(), 'uploads', 'heic-cache');
 
 const HEIF_IMAGE_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs']);
+const HEIF_STRICT_STILL_BRANDS = new Set(['heic', 'heix', 'heim', 'heis', 'hevm', 'hevs']);
 const HEIF_CONTAINER_BRANDS = new Set(['mif1', 'msf1', 'miaf']);
+const VIDEO_MAJOR_BRANDS = new Set([
+  'mp41', 'mp42', 'isom', 'iso2', 'iso3', 'iso4', 'iso5', 'iso6',
+  'qt  ', 'm4v ', 'm4vh', 'm4vp', 'avc1', 'hvc1', 'hev1',
+  '3gp4', '3gp5', '3gp6', '3gp7', '3g2a', '3g2b', '3g2c',
+  'mp71', 'msnv', 'nvr1', 'f4v ', 'dash', 'cmfc', 'dbvy', 'dby1',
+]);
 const AVIF_BRANDS = new Set(['avif', 'avis']);
 const AUDIO_FTYP_BRANDS = new Set(['m4a ', 'm4b ', 'mp4a']);
 
@@ -92,15 +99,24 @@ function readFtypBrands(buf: Buffer): { major: string; all: string[] } | null {
 
 /**
  * Returns true if the buffer is a HEIC / HEIF still image (checking both the ftyp major brand
- * AND compatible brands, while avoiding false positives on AVIF or regular MP4/MOV videos).
+ * AND compatible brands, while avoiding false positives on AVIF or regular MP4/MOV/HEVC videos).
+ *
+ * Note: Android/iOS/action-cam HEVC videos frequently use a video major brand (`mp42`, `isom`, `qt  `,
+ * `3gp5`, etc.) while listing `hevc`/`hevx` in their compatible brands. Those MUST be treated as
+ * video, never as HEIC still images.
  */
 export function isHeicBuffer(buf: Buffer): boolean {
   const ftyp = readFtypBrands(buf);
   if (!ftyp) return false;
-  if (ftyp.all.some((b) => HEIF_IMAGE_BRANDS.has(b))) return true;
-  if (HEIF_CONTAINER_BRANDS.has(ftyp.major) && !ftyp.all.some((b) => AVIF_BRANDS.has(b))) {
-    return true;
+  if (HEIF_IMAGE_BRANDS.has(ftyp.major)) return true;
+  if (VIDEO_MAJOR_BRANDS.has(ftyp.major)) {
+    // Only treat as HEIC if an unambiguous HEIF still-image brand is also declared
+    return ftyp.all.some((b) => HEIF_STRICT_STILL_BRANDS.has(b));
   }
+  if (HEIF_CONTAINER_BRANDS.has(ftyp.major)) {
+    return !ftyp.all.some((b) => AVIF_BRANDS.has(b));
+  }
+  if (ftyp.all.some((b) => HEIF_STRICT_STILL_BRANDS.has(b))) return true;
   return false;
 }
 
@@ -143,11 +159,17 @@ export function detectBufferFormat(buf: Buffer): DetectedMediaFormat {
   // ISO-BMFF containers (ftyp): HEIC/HEIF, AVIF, CR3, MP4/MOV/3GP, M4A
   const ftyp = readFtypBrands(buf);
   if (ftyp) {
-    if (ftyp.all.some((b) => HEIF_IMAGE_BRANDS.has(b))) return 'heic';
+    if (HEIF_IMAGE_BRANDS.has(ftyp.major)) return 'heic';
     if (ftyp.all.some((b) => AVIF_BRANDS.has(b))) return 'avif';
     if (HEIF_CONTAINER_BRANDS.has(ftyp.major)) return 'heic';
     if (ftyp.major === 'crx ' || ftyp.all.includes('crx ')) return 'tiff'; // Canon CR3 RAW
     if (AUDIO_FTYP_BRANDS.has(ftyp.major)) return 'audio';
+    if (VIDEO_MAJOR_BRANDS.has(ftyp.major)) {
+      // Never misclassify HEVC videos (`mp42`/`isom`/`qt  ` + compatible brand `hevc`) as HEIC stills
+      if (ftyp.all.some((b) => HEIF_STRICT_STILL_BRANDS.has(b))) return 'heic';
+      return 'video';
+    }
+    if (ftyp.all.some((b) => HEIF_STRICT_STILL_BRANDS.has(b))) return 'heic';
     return 'video';
   }
 
@@ -232,6 +254,7 @@ const WEB_SAFE_IMAGE_FORMATS = new Set<DetectedMediaFormat>(['jpeg', 'png', 'gif
  * Inspects magic bytes FIRST so HEIC/TIFF bytes mistakenly saved under a `.jpg` filename are caught!
  */
 export function needsImageConversion(buf: Buffer, fileName?: string, forceCompat = false): boolean {
+  if (isVideoName(fileName) || isAudioName(fileName)) return false;
   const fmt = detectBufferFormat(buf);
   if (ALWAYS_CONVERT_IMAGE_FORMATS.has(fmt)) return true;
   if (fmt === 'video' || fmt === 'audio') return false;
@@ -693,7 +716,10 @@ export async function serveVideoAsMp4(
 
           fs.mkdirSync(CACHE_DIR, { recursive: true });
           const tmpOut = path.join(CACHE_DIR, `${hash}.${process.pid}.${Date.now()}.tmp.mp4`);
-          const args = [
+          const threads = String(Math.max(1, Math.min(4, Number(process.env.FFMPEG_THREADS) || 2)));
+          const safeScale =
+            "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";
+          const baseArgs = [
             '-y',
             '-hide_banner',
             '-loglevel',
@@ -702,30 +728,45 @@ export async function serveVideoAsMp4(
             inputPath,
             '-map',
             '0:v:0?',
-            '-map',
-            '0:a:0?',
             '-c:v',
             'libx264',
             '-preset',
-            'veryfast',
+            'ultrafast',
             '-crf',
-            '22',
-            '-profile:v',
-            'high',
-            '-level:v',
-            '4.1',
+            '23',
+            '-threads',
+            threads,
+            '-vf',
+            safeScale,
             '-pix_fmt',
             'yuv420p',
+            '-max_muxing_queue_size',
+            '1024',
+          ];
+          const argsWithAudio = [
+            ...baseArgs,
+            '-map',
+            '0:a:0?',
             '-c:a',
             'aac',
             '-b:a',
             '160k',
+            '-ac',
+            '2',
+            '-ar',
+            '48000',
             '-movflags',
             '+faststart',
             tmpOut,
           ];
-          const resRun = await runWithStderr(ffmpeg, args, 180000);
-          if (!resRun.ok || !fs.existsSync(tmpOut)) {
+          let resRun = await runWithStderr(ffmpeg, argsWithAudio, 240000);
+          if (!resRun.ok || !fs.existsSync(tmpOut) || fs.statSync(tmpOut).size < 100) {
+            fs.rmSync(tmpOut, { force: true });
+            // Retry without audio track in case the source had a corrupted/unsupported audio stream
+            const argsVideoOnly = [...baseArgs, '-an', '-movflags', '+faststart', tmpOut];
+            resRun = await runWithStderr(ffmpeg, argsVideoOnly, 240000);
+          }
+          if (!resRun.ok || !fs.existsSync(tmpOut) || fs.statSync(tmpOut).size < 100) {
             logger.warn(`On-the-fly video transcode failed for ${storageKey}:`, resRun.stderr);
             fs.rmSync(tmpOut, { force: true });
             return null;

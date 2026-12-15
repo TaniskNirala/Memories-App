@@ -1,4 +1,13 @@
-import { safeExtension, isAllowedUploadMime, isAllowedMediaName, isAllowedImageUploadMime, mimeFromName } from '../security/media.ts';
+import {
+  safeExtension,
+  safeExtensionForUpload,
+  isAllowedUploadMime,
+  isAllowedMediaName,
+  isAllowedImageUploadMime,
+  isDangerousExtension,
+  mimeFromName,
+  normalizeMimeType,
+} from '../security/media.ts';
 import { makeWebCompatible, generateServerThumbnail, type UploadedFile } from '../media/transcode.ts';
 import { extractMotionPhotoFromFile } from '../media/livePhoto.ts';
 import { convertImageToJpeg } from '../media/heic.ts';
@@ -15,6 +24,7 @@ import { isDeleteProtected } from '../config.ts';
 import { avatarUrlFor } from '../security/avatars.ts';
 import { logger, errMessage } from '../logger.ts';
 import { canUserViewPost } from '../security/postAccess.ts';
+import { getPostCommentCountsForGroup } from '../security/commentAccess.ts';
 import { uploadProgressClients, emitStageProgress, emitUploadProgress, emitUploadDone } from '../uploadProgress.ts';
 import {
   uploadSessionManager,
@@ -41,7 +51,7 @@ const diskStorage = multer.diskStorage({
     cb(null, userDir);
   },
   filename: (_req, file, cb) => {
-    const ext = safeExtension(file.originalname, '.jpg');
+    const ext = safeExtensionForUpload(file.originalname, file.mimetype, '.jpg');
     if (file.fieldname === 'thumb') {
       cb(null, `${Date.now()}_${crypto.randomUUID()}_thumb${ext}`);
     } else {
@@ -55,14 +65,20 @@ const upload = multer({
   limits: { fileSize: 2 * GB, files: 2 }, // 2 GB limit for MTProto Telegram video support
   // Only photos, videos and audio. HTML, SVG, scripts and other active content are refused.
   fileFilter: (_req, file, cb) => {
-    const ext = path.extname(file.originalname || '');
-    const extOk = !ext || isAllowedMediaName(file.originalname);
-    // Some phones/PCs send HEIC, MKV etc. as "application/octet-stream" or with no type.
+    const rawMime = normalizeMimeType(file.mimetype);
+    if (isDangerousExtension(file.originalname || '', rawMime)) {
+      return cb(null, false);
+    }
+    // Some phones/PCs send HEIC, MKV, MOV etc. as "application/octet-stream" or with no type.
     // Trust the (allow-listed) extension in that case so the file isn't silently dropped.
     const byExt = mimeFromName(file.originalname);
-    if (byExt && (!file.mimetype || file.mimetype === 'application/octet-stream' || !isAllowedUploadMime(file.mimetype))) {
+    if (byExt && (!rawMime || rawMime === 'application/octet-stream' || !isAllowedUploadMime(rawMime))) {
       file.mimetype = byExt;
+    } else if (rawMime) {
+      file.mimetype = rawMime;
     }
+    const ext = path.extname(file.originalname || '');
+    const extOk = !ext || isAllowedMediaName(file.originalname) || isAllowedUploadMime(file.mimetype);
     cb(null, extOk && isAllowedUploadMime(file.mimetype));
   },
 });
@@ -160,47 +176,66 @@ async function finalizeUploadedMediaFile(params: {
       const isLargeFile = mainFile.size > 15 * MB;
       const fileBuf = isLargeFile && caps.backend === 'telegram' ? Buffer.alloc(0) : fs.readFileSync(mainFile.path);
 
-      const returnedMainKey = await storage.putObject(mainStorageKey, fileBuf, mainFile.mimetype, {
-        filePath: mainFile.path,
-        fileName: mainFile.originalname || mainFile.filename,
-        fileSize: mainFile.size,
-        onProgress: onCloudProgress,
-      });
-      if (typeof returnedMainKey === 'string' && returnedMainKey.length > 0) {
-        mainStorageKey = returnedMainKey;
-      }
+      const mainUploadPromise = storage
+        .putObject(mainStorageKey, fileBuf, mainFile.mimetype, {
+          filePath: mainFile.path,
+          fileName: mainFile.originalname || mainFile.filename,
+          fileSize: mainFile.size,
+          onProgress: onCloudProgress,
+        })
+        .then((returnedMainKey) => {
+          if (typeof returnedMainKey === 'string' && returnedMainKey.length > 0) {
+            mainStorageKey = returnedMainKey;
+          }
+        });
 
       const thumbIsImage = Boolean(activeThumbFile && activeThumbFile.mimetype.startsWith('image/'));
       const shouldUploadThumb =
         thumbIsImage &&
         (caps.backend !== 'telegram' || mainFile.size >= 250 * 1024 || mainFile.mimetype.startsWith('video'));
 
-      if (activeThumbFile && shouldUploadThumb) {
-        const thumbBuf = fs.readFileSync(activeThumbFile.path);
-        const returnedThumbKey = await storage.putObject(thumbStorageKey, thumbBuf, activeThumbFile.mimetype, {
-          filePath: activeThumbFile.path,
-          fileName: activeThumbFile.originalname || activeThumbFile.filename,
-          fileSize: activeThumbFile.size,
-        });
-        if (typeof returnedThumbKey === 'string' && returnedThumbKey.length > 0) {
-          thumbStorageKey = returnedThumbKey;
-        }
-      } else {
-        thumbStorageKey = mainStorageKey;
-      }
+      const thumbUploadPromise =
+        activeThumbFile && shouldUploadThumb
+          ? (() => {
+              const thumbBuf = fs.readFileSync(activeThumbFile.path);
+              return storage
+                .putObject(thumbStorageKey, thumbBuf, activeThumbFile.mimetype, {
+                  filePath: activeThumbFile.path,
+                  fileName: activeThumbFile.originalname || activeThumbFile.filename,
+                  fileSize: activeThumbFile.size,
+                })
+                .then((returnedThumbKey) => {
+                  if (typeof returnedThumbKey === 'string' && returnedThumbKey.length > 0) {
+                    thumbStorageKey = returnedThumbKey;
+                  }
+                });
+            })()
+          : Promise.resolve();
 
-      if (extractedLiveVideoFile && liveVideoStorageKey) {
-        const isLargeLive = extractedLiveVideoFile.size > 15 * MB;
-        const liveBuf =
-          isLargeLive && caps.backend === 'telegram' ? Buffer.alloc(0) : fs.readFileSync(extractedLiveVideoFile.path);
-        const returnedLiveKey = await storage.putObject(liveVideoStorageKey, liveBuf, extractedLiveVideoFile.mimetype, {
-          filePath: extractedLiveVideoFile.path,
-          fileName: extractedLiveVideoFile.originalname || extractedLiveVideoFile.filename,
-          fileSize: extractedLiveVideoFile.size,
-        });
-        if (typeof returnedLiveKey === 'string' && returnedLiveKey.length > 0) {
-          liveVideoStorageKey = returnedLiveKey;
-        }
+      const liveUploadPromise =
+        extractedLiveVideoFile && liveVideoStorageKey
+          ? (() => {
+              const isLargeLive = extractedLiveVideoFile.size > 15 * MB;
+              const liveBuf =
+                isLargeLive && caps.backend === 'telegram' ? Buffer.alloc(0) : fs.readFileSync(extractedLiveVideoFile.path);
+              return storage
+                .putObject(liveVideoStorageKey, liveBuf, extractedLiveVideoFile.mimetype, {
+                  filePath: extractedLiveVideoFile.path,
+                  fileName: extractedLiveVideoFile.originalname || extractedLiveVideoFile.filename,
+                  fileSize: extractedLiveVideoFile.size,
+                })
+                .then((returnedLiveKey) => {
+                  if (typeof returnedLiveKey === 'string' && returnedLiveKey.length > 0) {
+                    liveVideoStorageKey = returnedLiveKey;
+                  }
+                });
+            })()
+          : Promise.resolve();
+
+      await Promise.all([mainUploadPromise, thumbUploadPromise, liveUploadPromise]);
+
+      if (!shouldUploadThumb) {
+        thumbStorageKey = mainStorageKey;
       }
 
       if (isTelegramKey(mainStorageKey)) {
@@ -291,12 +326,10 @@ postsRouter.post('/upload-sessions', (req: AuthenticatedRequest, res) => {
       return res.status(400).json({ error: 'Valid fileName and fileSize are required' });
     }
 
-    const ext = path.extname(cleanName);
-    if (ext && !isAllowedMediaName(cleanName)) {
+    let resolvedMime = normalizeMimeType(mimeType);
+    if (isDangerousExtension(cleanName, resolvedMime)) {
       return res.status(415).json({ error: 'File type not allowed. Only photos, videos and audio are supported.' });
     }
-
-    let resolvedMime = String(mimeType || '').trim().toLowerCase();
     const byExt = mimeFromName(cleanName);
     if (byExt && (!resolvedMime || resolvedMime === 'application/octet-stream' || !isAllowedUploadMime(resolvedMime))) {
       resolvedMime = byExt;
@@ -363,7 +396,7 @@ postsRouter.get('/upload-sessions/:sessionId/status', (req: AuthenticatedRequest
 postsRouter.put(
   '/upload-sessions/:sessionId/chunks/:chunkIndex',
   express.raw({ type: '*/*', limit: `${Math.ceil(MAX_CHUNK_SIZE / MB)}mb` }),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     try {
       const chunkIndex = parseInt(String(req.params.chunkIndex || ''), 10);
       if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
@@ -374,7 +407,7 @@ postsRouter.put(
         return res.status(400).json({ error: 'Empty chunk payload' });
       }
 
-      const session = uploadSessionManager.writeChunkBuffer(
+      const session = await uploadSessionManager.writeChunkBufferAsync(
         req.params.sessionId,
         req.user!.id,
         chunkIndex,
@@ -416,7 +449,7 @@ postsRouter.post(
   }
 );
 
-postsRouter.post('/upload-sessions/:sessionId/complete', (req: AuthenticatedRequest, res) => {
+postsRouter.post('/upload-sessions/:sessionId/complete', async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.id;
   const session = uploadSessionManager.getSession(req.params.sessionId, userId);
   if (!session) {
@@ -433,11 +466,28 @@ postsRouter.post('/upload-sessions/:sessionId/complete', (req: AuthenticatedRequ
   }
 
   if (session.status === 'assembling' || session.status === 'converting' || session.status === 'cloud') {
+    await uploadSessionManager.waitForFinalization(session.id, 600);
+    const latest = uploadSessionManager.getSession(session.id, userId) || session;
+    if (latest.status === 'done' && latest.result) {
+      return res.json({
+        sessionId: latest.id,
+        status: 'done',
+        stagePct: 100,
+        result: latest.result,
+      });
+    }
+    if (latest.status === 'error') {
+      return res.status(500).json({
+        error: latest.error || 'File processing failed',
+        sessionId: latest.id,
+        status: 'error',
+      });
+    }
     return res.status(202).json({
-      sessionId: session.id,
-      status: session.status,
-      stagePct: session.stagePct,
-      stageLabel: session.stageLabel,
+      sessionId: latest.id,
+      status: latest.status,
+      stagePct: latest.stagePct,
+      stageLabel: latest.stageLabel,
     });
   }
 
@@ -459,7 +509,7 @@ postsRouter.post('/upload-sessions/:sessionId/complete', (req: AuthenticatedRequ
     if (!fs.existsSync(userDir)) {
       fs.mkdirSync(userDir, { recursive: true });
     }
-    const ext = safeExtension(session.fileName, '.bin');
+    const ext = safeExtensionForUpload(session.fileName, session.mimeType, '.mp4');
     const filename = `${Date.now()}_${crypto.randomUUID()}${ext}`;
     const assembledPath = path.join(userDir, filename);
 
@@ -529,11 +579,29 @@ postsRouter.post('/upload-sessions/:sessionId/complete', (req: AuthenticatedRequ
     }
   });
 
+  await uploadSessionManager.waitForFinalization(session.id, 600);
+  const latest = uploadSessionManager.getSession(session.id, userId) || session;
+  if (latest.status === 'done' && latest.result) {
+    return res.json({
+      sessionId: latest.id,
+      status: 'done',
+      stagePct: 100,
+      result: latest.result,
+    });
+  }
+  if (latest.status === 'error') {
+    return res.status(500).json({
+      error: latest.error || 'File processing failed',
+      sessionId: latest.id,
+      status: 'error',
+    });
+  }
+
   return res.status(202).json({
-    sessionId: session.id,
-    status: 'assembling',
-    stagePct: 5,
-    stageLabel: 'Assembling file…',
+    sessionId: latest.id,
+    status: latest.status,
+    stagePct: latest.stagePct,
+    stageLabel: latest.stageLabel || 'Assembling file…',
   });
 });
 
@@ -899,14 +967,15 @@ postsRouter.get('/:id', async (req: AuthenticatedRequest, res) => {
       : undefined) ||
     formattedPlacements[0]?.groupId;
 
-  let commentsCount = 0;
-  if (activeGroupId) {
-    const cCount = queryOne<{ count: number }>(
-      "SELECT COUNT(*) as count FROM comments WHERE target_type = 'post' AND target_id = ? AND group_id = ? AND deleted_at IS NULL",
-      [postId, activeGroupId]
-    );
-    commentsCount = cCount?.count || 0;
-  }
+  const commentCounts = getPostCommentCountsForGroup(
+    postId,
+    rawFiles.map((f) => String(f.id)),
+    activeGroupId ? String(activeGroupId) : undefined
+  );
+  const filesWithCommentCounts = filesWithUrls.map((f) => ({
+    ...f,
+    commentsCount: commentCounts.fileCounts[String(f.id)] || 0,
+  }));
 
   res.json({
     post: {
@@ -928,10 +997,11 @@ postsRouter.get('/:id', async (req: AuthenticatedRequest, res) => {
         avatarColor: owner.avatar_color,
         avatarUrl: avatarUrlFor(owner.avatar_url),
       },
-      files: filesWithUrls,
+      files: filesWithCommentCounts,
       placements: formattedPlacements,
       activeGroupId,
-      commentsCount,
+      commentsCount: commentCounts.totalCommentsCount,
+      memoryCommentsCount: commentCounts.memoryCommentsCount,
     },
   });
 });
@@ -994,6 +1064,8 @@ postsRouter.delete('/:id', async (req: AuthenticatedRequest, res) => {
     }
     run("DELETE FROM item_groups WHERE item_type = 'post' AND item_id = ?", [postId]);
     run('DELETE FROM album_items WHERE post_id = ?', [postId]);
+    run("DELETE FROM comments WHERE target_type = 'file' AND target_id IN (SELECT id FROM post_files WHERE post_id = ?)", [postId]);
+    run("DELETE FROM reactions WHERE target_type = 'file' AND target_id IN (SELECT id FROM post_files WHERE post_id = ?)", [postId]);
     run('DELETE FROM post_files WHERE post_id = ?', [postId]);
     run("DELETE FROM comments WHERE target_type = 'post' AND target_id = ?", [postId]);
     run("DELETE FROM reactions WHERE target_type = 'post' AND target_id = ?", [postId]);
@@ -1242,6 +1314,8 @@ postsRouter.delete('/:id/files/:fileId', async (req: AuthenticatedRequest, res) 
     logger.warn('Could not delete a storage object (it may remain as an orphan):', err);
   }
 
+  run("DELETE FROM comments WHERE target_type = 'file' AND target_id = ?", [fileId]);
+  run("DELETE FROM reactions WHERE target_type = 'file' AND target_id = ?", [fileId]);
   run('DELETE FROM post_files WHERE id = ?', [fileId]);
   res.json({ success: true, message: 'Photo deleted' });
 });
@@ -1612,9 +1686,15 @@ postsRouter.post('/duplicates/resolve', async (req: AuthenticatedRequest, res) =
   if ((totalFiles?.count || 0) <= 1) {
     run("DELETE FROM item_groups WHERE item_type = 'post' AND item_id = ?", [postId]);
     run('DELETE FROM album_items WHERE post_id = ?', [postId]);
+    run("DELETE FROM comments WHERE target_type = 'file' AND target_id IN (SELECT id FROM post_files WHERE post_id = ?)", [postId]);
+    run("DELETE FROM reactions WHERE target_type = 'file' AND target_id IN (SELECT id FROM post_files WHERE post_id = ?)", [postId]);
     run('DELETE FROM post_files WHERE post_id = ?', [postId]);
+    run("DELETE FROM comments WHERE target_type = 'post' AND target_id = ?", [postId]);
+    run("DELETE FROM reactions WHERE target_type = 'post' AND target_id = ?", [postId]);
     run('DELETE FROM posts WHERE id = ?', [postId]);
   } else {
+    run("DELETE FROM comments WHERE target_type = 'file' AND target_id = ?", [fileId]);
+    run("DELETE FROM reactions WHERE target_type = 'file' AND target_id = ?", [fileId]);
     run('DELETE FROM post_files WHERE id = ?', [fileId]);
   }
 

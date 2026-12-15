@@ -28,7 +28,7 @@ import {
   RefreshCw,
   Music,
 } from 'lucide-react';
-import { FeedItem, Group } from '../types/index.ts';
+import { FeedItem, Group, PostFile } from '../types/index.ts';
 import { useAuth, apiFetch } from '../context/AuthContext.tsx';
 import { PhotoEditorModal, PhotoEditorResult } from './PhotoEditorModal.tsx';
 import { AddPhotosToAlbumModal } from './AddPhotosToAlbumModal.tsx';
@@ -48,7 +48,7 @@ interface MediaViewerModalProps {
   initialMode?: 'grid' | 'expanded';
   isOpen: boolean;
   onClose: () => void;
-  onOpenComments: (item: FeedItem) => void;
+  onOpenComments: (item: FeedItem, file?: PostFile | null) => void;
   onOpenShareModal: (item: FeedItem) => void;
   onDeletePost: (postId: string, permanent?: boolean) => void;
   onDeleteFile?: (postId: string, fileId: string) => Promise<void> | void;
@@ -306,6 +306,11 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
 
   const canDelete = (isOwner || isAdmin) && !isDeleteProtected;
   const hasMultiplePhotos = files.length > 1;
+  const fileCommentsTotal = files.reduce((sum, f) => sum + (f.commentsCount || 0), 0);
+  const memoryCommentsCount =
+    typeof item.memoryCommentsCount === 'number'
+      ? item.memoryCommentsCount
+      : Math.max(0, (item.commentsCount || 0) - fileCommentsTotal);
 
   // Double click to toggle zoom (1x <-> 2.5x)
   const handleDoubleClick = () => {
@@ -411,7 +416,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   };
 
   return (
-    <div className="scrim !p-0 z-[70] select-none">
+    <div className="scrim !p-0 !bg-black/92 backdrop-blur-md z-[70] select-none">
       {/* Top action bar */}
       <div className="absolute top-0 left-0 right-0 z-30 flex items-center justify-between gap-2 px-3 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] sm:p-4 bg-gradient-to-b from-black/90 via-black/60 to-transparent">
         {/* Left: Author & Album info */}
@@ -782,7 +787,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                 )}
 
                 <button
-                  onClick={() => onOpenComments(item)}
+                  onClick={() => onOpenComments(item, null)}
                   className="px-3.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center gap-1.5 transition"
                 >
                   <MessageSquare className="w-3.5 h-3.5 text-amber-400" />
@@ -921,8 +926,27 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                     </button>
                   )}
 
+                  {/* Per-photo comment button on Thumbnail in Grid */}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenComments(item, file);
+                    }}
+                    aria-label={`Comment on ${isVideoMedia(file) ? 'video' : isAudioMedia(file) ? 'audio' : 'photo'} #${idx + 1}`}
+                    title={`Comment on #${idx + 1}`}
+                    className={`absolute bottom-2 right-2 z-10 h-8 px-2.5 rounded-full border text-[11px] font-semibold flex items-center gap-1 shadow-md transition whitespace-nowrap cursor-pointer ${
+                      (file.commentsCount || 0) > 0
+                        ? 'bg-black/85 border-amber-400/60 text-amber-300 hover:bg-amber-500 hover:text-neutral-950'
+                        : 'bg-black/75 border-white/20 text-white hover:bg-amber-500 hover:text-neutral-950 sm:opacity-85 sm:group-hover:opacity-100'
+                    }`}
+                  >
+                    <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                    {(file.commentsCount || 0) > 0 && <span>{formatCount(file.commentsCount)}</span>}
+                  </button>
+
                   {/* Hover Overlay */}
-                  <div className="hidden sm:flex absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex-col items-center justify-center gap-1.5 text-white">
+                  <div className="pointer-events-none hidden sm:flex absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex-col items-center justify-center gap-1.5 text-white">
                     <div className="w-9 h-9 rounded-full bg-amber-500 text-neutral-950 flex items-center justify-center shadow-md">
                       <Maximize2 className="w-4 h-4" />
                     </div>
@@ -955,7 +979,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
       {/* MODE 2: FULLSCREEN EXPANDED LIGHTBOX WITH ZOOM & PAN     */}
       {/* ======================================================== */}
       {(viewMode === 'expanded' || !hasMultiplePhotos) && (
-        <div className="relative w-full h-full flex flex-col items-center justify-center pt-14 pb-28 sm:pb-32 overflow-hidden">
+        <div className="relative w-full h-full flex flex-col items-center justify-center pt-14 pb-40 sm:pb-32 overflow-hidden">
           {/* Floating Zoom Controls Bar (photos only) */}
           {currentFile && !isVideoMedia(currentFile) && !isAudioMedia(currentFile) && (
             <div className="absolute top-16 right-4 sm:top-18 sm:right-6 z-30 flex items-center gap-1 bg-black/80 backdrop-blur-md border border-white/20 rounded-full px-2 py-1 shadow-2xl text-white text-xs">
@@ -1234,8 +1258,8 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
           <div className="absolute bottom-0 left-0 right-0 z-30 px-3 pt-3 pb-[max(0.85rem,env(safe-area-inset-bottom))] sm:p-4 bg-gradient-to-t from-black/95 via-black/85 to-transparent text-white space-y-2.5">
             <div className="max-w-4xl mx-auto">
               {/* Caption & Comments Bar */}
-              <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2.5 sm:gap-4">
-                <div className="min-w-0 flex-1">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
+                <div className="min-w-0 w-full sm:w-auto sm:flex-1">
                   <div className="flex items-center gap-2 mb-0.5">
                     {item.caption ? (
                       <p className="text-sm font-semibold truncate">{item.caption}</p>
@@ -1281,14 +1305,44 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    onClick={() => onOpenComments(item)}
-                    className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-semibold transition"
-                  >
-                    <MessageSquare className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Comments ({formatCount(item.commentsCount)})</span>
-                  </button>
+                <div className="flex items-center gap-2 shrink-0 flex-wrap w-full sm:w-auto sm:justify-end">
+                  {hasMultiplePhotos && currentFile ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onOpenComments(item, currentFile)}
+                        aria-label={`Comment on ${isVideoMedia(currentFile) ? 'video' : isAudioMedia(currentFile) ? 'audio' : 'photo'} #${fileIndex + 1}`}
+                        className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-neutral-950 text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer shadow-md"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {isVideoMedia(currentFile)
+                            ? `Video #${fileIndex + 1}`
+                            : isAudioMedia(currentFile)
+                              ? `Audio #${fileIndex + 1}`
+                              : `Photo #${fileIndex + 1}`}{' '}
+                          Comments ({formatCount(currentFile.commentsCount || 0)})
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenComments(item, null)}
+                        title="Open comments for the whole memory"
+                        className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <span>Memory ({formatCount(memoryCommentsCount)})</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onOpenComments(item, null)}
+                      className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-semibold transition whitespace-nowrap shrink-0"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Comments ({formatCount(item.commentsCount)})</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1344,6 +1398,11 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                           }}
                           className="w-full h-full object-cover"
                         />
+                      )}
+                      {(f.commentsCount || 0) > 0 && (
+                        <span className="absolute top-0.5 right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-neutral-950 text-[9px] font-bold flex items-center justify-center shadow pointer-events-none">
+                          {formatCount(f.commentsCount)}
+                        </span>
                       )}
                       {f.tgDeleted && (
                         <span className="absolute inset-x-0 bottom-0 bg-rose-600/95 text-white text-[7px] font-bold uppercase text-center py-px pointer-events-none">

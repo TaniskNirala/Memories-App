@@ -387,6 +387,25 @@ test('TelegramStorageAdapter pools multiple bots in parallel for split upload, d
     const downloaded = await adapter.getObject(splitKey);
     assert.ok(downloaded);
     assert.equal(Buffer.compare(downloaded.data, originalData), 0);
+
+    // Verify botTokensRaw alone (without legacy TELEGRAM_BOT_TOKEN) works AND beats MTProto for parallel split uploads
+    const botTokensOnlyAdapter = new TelegramStorageAdapter({
+      botTokensRaw: `${tokens[0]}\n${tokens[1]}\n${tokens[2]}`,
+      chatId: '-100998877',
+      mtprotoServerUrl: 'https://mtproto.invalid',
+      cacheDir: path.join(tmpDir, 'cache2'),
+      manifestStore,
+      splitEnabled: true,
+    });
+    assert.equal(botTokensOnlyAdapter.getBotCount(), 3);
+    assert.equal(botTokensOnlyAdapter.hasMtproto(), true);
+    const keyWithoutPrimaryToken = await botTokensOnlyAdapter.putObject(
+      'posts/u1/no_primary_tok.mov',
+      originalData.subarray(0, 2 * 1024 * 1024 + 512),
+      'video/quicktime',
+      { fileName: 'no_primary_tok.mov' }
+    );
+    assert.equal(parseTelegramKey(keyWithoutPrimaryToken)?.lane, 'split');
   } finally {
     globalThis.fetch = originalFetch;
     if (prevThresh === undefined) delete process.env.TELEGRAM_SPLIT_THRESHOLD_MB;

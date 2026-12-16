@@ -131,7 +131,7 @@ export const Modal: React.FC<{
 
   return createPortal(
     <div
-      className="scrim"
+      className="scrim z-[75]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

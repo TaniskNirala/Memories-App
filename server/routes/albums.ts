@@ -13,10 +13,9 @@ albumsRouter.use(requireApproved);
 
 // Helper to check if user can view an album
 export function canUserViewAlbum(userId: string, userRole: string, albumId: string): boolean {
-  if (userRole === 'admin') return true;
-
-  const album = queryOne<Row>('SELECT * FROM albums WHERE id = ?', [albumId]);
+  const album = queryOne<Row>('SELECT * FROM albums WHERE id = ? AND deleted_at IS NULL', [albumId]);
   if (!album) return false;
+  if (userRole === 'admin') return true;
   if (album.creator_id === userId) return true;
   if (album.status !== 'approved') return false;
 
@@ -109,7 +108,13 @@ albumsRouter.get('/', async (req: AuthenticatedRequest, res) => {
 
   let sql = `
     SELECT DISTINCT a.*, u.username as creator_username, u.display_name as creator_display_name,
-      (SELECT COUNT(*) FROM album_items ai WHERE ai.album_id = a.id) as item_count
+      COALESCE((
+        SELECT COUNT(pf.id)
+        FROM album_items ai
+        JOIN posts p ON ai.post_id = p.id AND p.deleted_at IS NULL
+        JOIN post_files pf ON pf.post_id = p.id
+        WHERE ai.album_id = a.id
+      ), 0) as item_count
     FROM albums a
     JOIN users u ON a.creator_id = u.id
   `;
@@ -119,9 +124,11 @@ albumsRouter.get('/', async (req: AuthenticatedRequest, res) => {
     sql += `
       LEFT JOIN item_groups ig ON ig.item_type = 'album' AND ig.item_id = a.id
       LEFT JOIN group_members gm ON ig.group_id = gm.group_id AND gm.user_id = ?
-      WHERE (a.creator_id = ? OR (a.status = 'approved' AND gm.user_id = ?))
+      WHERE a.deleted_at IS NULL AND (a.creator_id = ? OR (a.status = 'approved' AND gm.user_id = ?))
     `;
     params.push(userId, userId, userId);
+  } else {
+    sql += ` WHERE a.deleted_at IS NULL `;
   }
 
   sql += ` ORDER BY a.created_at DESC`;
@@ -553,8 +560,39 @@ albumsRouter.post('/:id/convert-to-event', (req: AuthenticatedRequest, res) => {
   });
 });
 
-// Delete album / collection: Protected in preview; active on Render
-albumsRouter.delete('/:id', (req: AuthenticatedRequest, res) => {
+// Restore album / event from trash
+albumsRouter.post('/:id/restore', (req: AuthenticatedRequest, res) => {
+  const albumId = req.params.id;
+  const userId = req.user!.id;
+  const isAdmin = req.user!.role === 'admin';
+
+  const album = queryOne<Row>('SELECT * FROM albums WHERE id = ?', [albumId]);
+  if (!album) return res.status(404).json({ error: 'Album not found' });
+  if (!isAdmin && album.creator_id !== userId) {
+    return res.status(403).json({ error: 'Only the creator or admin can restore this album' });
+  }
+
+  run('UPDATE albums SET deleted_at = NULL WHERE id = ?', [albumId]);
+
+  // Keep any backing converted post non-standalone and un-trashed if needed
+  const convertedBackingPosts = queryAll<Row>(
+    `SELECT p.id, p.deleted_at, p.is_standalone
+     FROM album_items ai
+     JOIN posts p ON p.id = ai.post_id
+     WHERE ai.album_id = ? AND ai.added_at = ?`,
+    [albumId, album.created_at]
+  );
+  for (const p of convertedBackingPosts) {
+    if (p.deleted_at || p.is_standalone) {
+      run('UPDATE posts SET deleted_at = NULL, is_standalone = 0 WHERE id = ?', [p.id]);
+    }
+  }
+
+  res.json({ success: true, message: 'Collection restored' });
+});
+
+// Delete album / collection: soft trash by default, permanent purge when requested
+albumsRouter.delete('/:id', async (req: AuthenticatedRequest, res) => {
   if (isDeleteProtected()) {
     return res.status(403).json({
       error: 'Deletion is protected in this AI Studio preview to safeguard live memories and albums. Delete is fully available on your Render deployment.',
@@ -571,6 +609,55 @@ albumsRouter.delete('/:id', (req: AuthenticatedRequest, res) => {
     return res.status(403).json({ error: 'Only the creator or admin can delete this album' });
   }
 
+  const permanent = req.query.permanent === 'true' || req.body?.permanent === true;
+
+  if (!permanent) {
+    run('UPDATE albums SET deleted_at = ? WHERE id = ?', [new Date().toISOString(), albumId]);
+    return res.json({ success: true, message: 'Moved to trash' });
+  }
+
+  // Permanent deletion: remove exclusive non-standalone backing posts created specifically
+  // for this album/event (or converted directly into it), while leaving shared library posts intact.
+  const exclusiveBackingPosts = queryAll<Row>(
+    `SELECT p.id
+     FROM album_items ai
+     JOIN posts p ON p.id = ai.post_id
+     WHERE ai.album_id = ?
+       AND p.is_standalone = 0
+       AND NOT EXISTS (
+         SELECT 1 FROM album_items ai2 WHERE ai2.post_id = p.id AND ai2.album_id != ?
+       )`,
+    [albumId, albumId]
+  );
+
+  if (exclusiveBackingPosts.length > 0) {
+    const storage = getStorageAdapter();
+    for (const bp of exclusiveBackingPosts) {
+      const files = queryAll<Row>('SELECT * FROM post_files WHERE post_id = ?', [bp.id]);
+      for (const f of files) {
+        try {
+          await storage.deleteObject(f.storage_key);
+          if (f.thumb_key && f.thumb_key !== f.storage_key) {
+            await storage.deleteObject(f.thumb_key);
+          }
+          if (f.live_video_key) {
+            await storage.deleteObject(f.live_video_key);
+          }
+        } catch (err) {
+          logger.warn('Could not delete a storage object (it may remain as an orphan):', err);
+        }
+      }
+      run("DELETE FROM item_groups WHERE item_type = 'post' AND item_id = ?", [bp.id]);
+      run('DELETE FROM album_items WHERE post_id = ?', [bp.id]);
+      run("DELETE FROM comments WHERE target_type = 'file' AND target_id IN (SELECT id FROM post_files WHERE post_id = ?)", [bp.id]);
+      run("DELETE FROM reactions WHERE target_type = 'file' AND target_id IN (SELECT id FROM post_files WHERE post_id = ?)", [bp.id]);
+      run('DELETE FROM post_files WHERE post_id = ?', [bp.id]);
+      run("DELETE FROM comments WHERE target_type = 'post' AND target_id = ?", [bp.id]);
+      run("DELETE FROM reactions WHERE target_type = 'post' AND target_id = ?", [bp.id]);
+      run('DELETE FROM posts WHERE id = ?', [bp.id]);
+    }
+  }
+
   run("DELETE FROM item_groups WHERE item_type = 'album' AND item_id = ?", [albumId]);
   run('DELETE FROM event_attendance WHERE event_id = ?', [albumId]);
   run('DELETE FROM event_notes WHERE event_id = ?', [albumId]);
@@ -579,6 +666,6 @@ albumsRouter.delete('/:id', (req: AuthenticatedRequest, res) => {
   run("DELETE FROM reactions WHERE target_type = 'album' AND target_id = ?", [albumId]);
   run('DELETE FROM albums WHERE id = ?', [albumId]);
 
-  res.json({ success: true, message: 'Album deleted successfully' });
+  res.json({ success: true, message: 'Album permanently deleted' });
 });
 

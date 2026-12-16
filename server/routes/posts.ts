@@ -1333,21 +1333,90 @@ postsRouter.post('/:id/restore', (req: AuthenticatedRequest, res) => {
     return res.status(403).json({ error: 'Permission denied' });
   }
 
-  run('UPDATE posts SET deleted_at = NULL WHERE id = ?', [postId]);
+  // If this post is the backing post of an active converted event, keep is_standalone = 0
+  // so restoring it never creates a duplicate memory card on the timeline.
+  const activeConvertedEvent = queryOne<Row>(
+    `SELECT a.id
+     FROM album_items ai
+     JOIN albums a ON a.id = ai.album_id
+     WHERE ai.post_id = ? AND a.is_event = 1 AND a.deleted_at IS NULL AND a.created_at = ai.added_at
+     LIMIT 1`,
+    [postId]
+  );
+
+  if (activeConvertedEvent) {
+    run('UPDATE posts SET deleted_at = NULL, is_standalone = 0 WHERE id = ?', [postId]);
+  } else {
+    run('UPDATE posts SET deleted_at = NULL WHERE id = ?', [postId]);
+  }
   res.json({ success: true, message: 'Post restored' });
 });
 
-// List items in trash for current user
-postsRouter.get('/trash/list', (req: AuthenticatedRequest, res) => {
+// List items in trash for current user (posts + albums/events)
+postsRouter.get('/trash/list', async (req: AuthenticatedRequest, res) => {
   const userId = req.user!.id;
   const isAdmin = req.user!.role === 'admin';
+  const storage = getStorageAdapter();
 
-  const sql = isAdmin
+  const postSql = isAdmin
     ? 'SELECT * FROM posts WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC'
     : 'SELECT * FROM posts WHERE deleted_at IS NOT NULL AND owner_id = ? ORDER BY deleted_at DESC';
 
-  const posts = queryAll<Row>(sql, isAdmin ? [] : [userId]);
-  res.json({ trash: posts });
+  const trashedPosts = queryAll<Row>(postSql, isAdmin ? [] : [userId]);
+
+  const albumSql = isAdmin
+    ? 'SELECT * FROM albums WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC'
+    : 'SELECT * FROM albums WHERE deleted_at IS NOT NULL AND creator_id = ? ORDER BY deleted_at DESC';
+
+  const trashedAlbums = queryAll<Row>(albumSql, isAdmin ? [] : [userId]);
+
+  const formattedPosts = await Promise.all(
+    trashedPosts.map(async (p) => {
+      const firstFile = queryOne<Row>(
+        'SELECT thumb_key, storage_key FROM post_files WHERE post_id = ? ORDER BY position ASC LIMIT 1',
+        [p.id]
+      );
+      const thumbUrl = firstFile
+        ? await storage.getSignedViewUrl(firstFile.thumb_key || firstFile.storage_key)
+        : undefined;
+      return {
+        ...p,
+        itemType: 'post' as const,
+        files: thumbUrl ? [{ thumbUrl }] : [],
+      };
+    })
+  );
+
+  const formattedAlbums = await Promise.all(
+    trashedAlbums.map(async (alb) => {
+      const firstFile = queryOne<Row>(
+        `SELECT pf.thumb_key, pf.storage_key
+         FROM album_items ai
+         JOIN posts p ON ai.post_id = p.id
+         JOIN post_files pf ON pf.post_id = p.id
+         WHERE ai.album_id = ?
+         ORDER BY ai.position ASC, pf.position ASC LIMIT 1`,
+        [alb.id]
+      );
+      const thumbUrl = firstFile
+        ? await storage.getSignedViewUrl(firstFile.thumb_key || firstFile.storage_key)
+        : undefined;
+      return {
+        id: alb.id,
+        itemType: 'album' as const,
+        isEvent: Boolean(alb.is_event),
+        caption: alb.title,
+        deleted_at: String(alb.deleted_at || ''),
+        files: thumbUrl ? [{ thumbUrl }] : [],
+      };
+    })
+  );
+
+  const trash = [...formattedPosts, ...formattedAlbums].sort(
+    (a, b) => new Date(String(b.deleted_at || '')).getTime() - new Date(String(a.deleted_at || '')).getTime()
+  );
+
+  res.json({ trash });
 });
 
 // Admin visibility override
@@ -1430,6 +1499,34 @@ postsRouter.post('/:id/convert-to-event', async (req: AuthenticatedRequest, res)
   if (!isAdmin && post.owner_id !== userId) {
     return res.status(403).json({ error: 'Only the author or an admin can convert this memory' });
   }
+  if (post.deleted_at) {
+    return res.status(400).json({ error: 'Cannot convert a trashed memory. Restore it first.' });
+  }
+
+  // Idempotency: if this post was already promoted into an active Event, ensure is_standalone = 0
+  // and return the existing Event rather than creating a second duplicate Event.
+  const existingConverted = queryOne<Row>(
+    `SELECT a.*
+     FROM album_items ai
+     JOIN albums a ON a.id = ai.album_id
+     WHERE ai.post_id = ? AND a.is_event = 1 AND a.deleted_at IS NULL AND a.created_at = ai.added_at
+     LIMIT 1`,
+    [postId]
+  );
+  if (existingConverted) {
+    if (post.is_standalone) {
+      run('UPDATE posts SET is_standalone = 0 WHERE id = ?', [postId]);
+    }
+    return res.json({
+      success: true,
+      alreadyConverted: true,
+      message: 'Memory is already an Event',
+      albumId: existingConverted.id,
+      title: existingConverted.title,
+      eventDate: existingConverted.event_date,
+      eventPlace: existingConverted.event_place,
+    });
+  }
 
   const now = new Date().toISOString();
   const albumId = crypto.randomUUID();
@@ -1444,12 +1541,23 @@ postsRouter.post('/:id/convert-to-event', async (req: AuthenticatedRequest, res)
     [albumId, albumTitle, description?.trim() || post.caption || null, userId, dateToUse, placeToUse, now]
   );
 
-  // Link post into album_items
+  // Link post into album_items and mark the post non-standalone so it does not duplicate on the timeline
   run(
     `INSERT INTO album_items (album_id, post_id, position, added_at)
      VALUES (?, ?, 0, ?)`,
     [albumId, postId, now]
   );
+  run('UPDATE posts SET is_standalone = 0 WHERE id = ?', [postId]);
+
+  // Migrate post-level comments and reactions onto the new event album so discussion carries over
+  run("UPDATE comments SET target_type = 'album', target_id = ? WHERE target_type = 'post' AND target_id = ?", [
+    albumId,
+    postId,
+  ]);
+  run("UPDATE reactions SET target_type = 'album', target_id = ? WHERE target_type = 'post' AND target_id = ?", [
+    albumId,
+    postId,
+  ]);
 
   // Copy placements from item_groups
   const postPlacements = queryAll<Row>("SELECT group_id FROM item_groups WHERE item_type = 'post' AND item_id = ?", [postId]);

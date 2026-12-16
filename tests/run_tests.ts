@@ -971,6 +971,136 @@ async function runTests() {
     }
 
     // -------------------------------------------------------------
+    // Test Case 16: Convert memory to Event replaces standalone card cleanly + Trash/Restore
+    // -------------------------------------------------------------
+    console.log('\n[Test 16] Convert memory to Event deduplication, idempotency & Event trash/restore:');
+    try {
+      const mayaToken = await loginUser(baseUrl, 'maya', 'secret123');
+      const mayaAuth = { Authorization: `Bearer ${mayaToken}`, 'Content-Type': 'application/json' };
+      const nowIso = new Date().toISOString();
+      const convPostId = 'p-convert-dedup-test';
+
+      run(
+        `INSERT OR REPLACE INTO posts (id, owner_id, caption, taken_at, uploaded_at, date_basis, is_standalone, deleted_at, created_at)
+         VALUES (?, 'u-maya', 'Simmi Birthday Test', ?, ?, 'taken_at', 1, NULL, ?)`,
+        [convPostId, nowIso, nowIso, nowIso]
+      );
+      run(
+        `INSERT OR REPLACE INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type)
+         VALUES ('pf-conv-1', ?, 'posts/u-maya/c1.jpg', 'photo', 0, 'posts/u-maya/c1.jpg', 1000, 'image/jpeg')`,
+        [convPostId]
+      );
+      run(
+        `INSERT OR REPLACE INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type)
+         VALUES ('pf-conv-2', ?, 'posts/u-maya/c2.jpg', 'photo', 1, 'posts/u-maya/c2.jpg', 1000, 'image/jpeg')`,
+        [convPostId]
+      );
+      run(
+        `INSERT OR REPLACE INTO item_groups (id, item_type, item_id, group_id, added_by, is_reference, reference_status, added_at)
+         VALUES ('ig-conv-hikers', 'post', ?, ?, 'u-maya', 0, 'approved', ?)`,
+        [convPostId, gHikersId, nowIso]
+      );
+      run(
+        `INSERT OR REPLACE INTO comments (id, target_type, target_id, group_id, author_id, text, created_at)
+         VALUES ('c-conv-pre', 'post', ?, ?, 'u-maya', 'Pre-conversion comment', ?)`,
+        [convPostId, gHikersId, nowIso]
+      );
+
+      // Convert post to event
+      const convRes = await fetch(`${baseUrl}/api/posts/${convPostId}/convert-to-event`, {
+        method: 'POST',
+        headers: mayaAuth,
+        body: JSON.stringify({ title: 'Simmi Birthday Event', eventDate: nowIso.slice(0, 10), eventPlace: 'Meet' }),
+      });
+      const convData: any = await convRes.json();
+      if (convRes.status !== 201 || !convData.albumId) {
+        throw new Error(`Convert failed: ${convRes.status} ${JSON.stringify(convData)}`);
+      }
+
+      // Converting again is idempotent (no second event created)
+      const convAgainRes = await fetch(`${baseUrl}/api/posts/${convPostId}/convert-to-event`, {
+        method: 'POST',
+        headers: mayaAuth,
+        body: JSON.stringify({ title: 'Simmi Birthday Event' }),
+      });
+      const convAgainData: any = await convAgainRes.json();
+      if (!convAgainData.alreadyConverted || convAgainData.albumId !== convData.albumId) {
+        throw new Error(`Repeat convert was not idempotent: ${JSON.stringify(convAgainData)}`);
+      }
+
+      // Feed must show ONLY the Event collection_card with 2 photos, and NO duplicate single_post
+      const feedAfter: any = await (await fetch(`${baseUrl}/api/feed?limit=30`, { headers: mayaAuth })).json();
+      const dupPostInFeed = (feedAfter.items || []).find((i: any) => i.type === 'single_post' && i.id === convPostId);
+      const eventInFeed = (feedAfter.items || []).find((i: any) => i.type === 'collection_card' && i.id === convData.albumId);
+      if (dupPostInFeed) {
+        throw new Error('Converted post still appeared as a duplicate single_post on the feed!');
+      }
+      if (!eventInFeed || eventInFeed.itemCount !== 2 || !eventInFeed.isEvent) {
+        throw new Error(`Converted event missing or wrong count in feed: ${JSON.stringify(eventInFeed)}`);
+      }
+
+      // Pre-conversion memory comment migrated to the event album
+      const albumComments: any = await (
+        await fetch(`${baseUrl}/api/comments?targetType=album&targetId=${convData.albumId}&groupId=${gHikersId}`, {
+          headers: mayaAuth,
+        })
+      ).json();
+      if (!albumComments.comments?.some((c: any) => c.text === 'Pre-conversion comment')) {
+        throw new Error('Pre-conversion memory comment did not migrate to converted event');
+      }
+
+      // Soft-delete (Move to Trash) the event
+      const trashRes = await fetch(`${baseUrl}/api/albums/${convData.albumId}`, {
+        method: 'DELETE',
+        headers: mayaAuth,
+        body: JSON.stringify({ permanent: false }),
+      });
+      if (!trashRes.ok) throw new Error(`Soft delete album failed: ${trashRes.status}`);
+
+      // Event removed from feed and appears in trash list
+      const feedWhileTrashed: any = await (await fetch(`${baseUrl}/api/feed?limit=30`, { headers: mayaAuth })).json();
+      if ((feedWhileTrashed.items || []).some((i: any) => i.id === convData.albumId || i.id === convPostId)) {
+        throw new Error('Trashed event or backing post still visible in feed');
+      }
+      const trashList: any = await (await fetch(`${baseUrl}/api/posts/trash/list`, { headers: mayaAuth })).json();
+      const trashedEntry = (trashList.trash || []).find((t: any) => t.itemType === 'album' && t.id === convData.albumId);
+      if (!trashedEntry) {
+        throw new Error('Trashed event missing from /api/posts/trash/list');
+      }
+
+      // Restore event from trash -> comes back with 2 photos and still no duplicate single_post
+      const restoreRes = await fetch(`${baseUrl}/api/albums/${convData.albumId}/restore`, {
+        method: 'POST',
+        headers: mayaAuth,
+      });
+      if (!restoreRes.ok) throw new Error(`Restore album failed: ${restoreRes.status}`);
+
+      const feedRestored: any = await (await fetch(`${baseUrl}/api/feed?limit=30`, { headers: mayaAuth })).json();
+      const restoredEvent = (feedRestored.items || []).find((i: any) => i.type === 'collection_card' && i.id === convData.albumId);
+      const restoredDupPost = (feedRestored.items || []).find((i: any) => i.type === 'single_post' && i.id === convPostId);
+      if (!restoredEvent || restoredEvent.itemCount !== 2 || restoredDupPost) {
+        throw new Error(`Restored event invalid: event=${JSON.stringify(restoredEvent)} dup=${Boolean(restoredDupPost)}`);
+      }
+
+      // Permanent delete removes album and exclusive backing post cleanly
+      const permDelRes = await fetch(`${baseUrl}/api/albums/${convData.albumId}`, {
+        method: 'DELETE',
+        headers: mayaAuth,
+        body: JSON.stringify({ permanent: true }),
+      });
+      if (!permDelRes.ok) throw new Error(`Permanent delete album failed: ${permDelRes.status}`);
+      const orphanPost = queryOne('SELECT id FROM posts WHERE id = ?', [convPostId]);
+      if (orphanPost) {
+        throw new Error('Permanent event delete left orphan backing post behind');
+      }
+
+      results.push({ name: 'Convert memory to Event deduplication, idempotency & Event trash/restore', passed: true });
+    } catch (err: any) {
+      console.error('✗ FAIL: Test 16 failed:', err.message);
+      results.push({ name: 'Convert memory to Event deduplication, idempotency & Event trash/restore', passed: false, error: err.message });
+    }
+
+    // -------------------------------------------------------------
     // Summary
     // -------------------------------------------------------------
     console.log('\n=======================================');

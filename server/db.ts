@@ -15,6 +15,7 @@ import {
   setNeonWriteForwarding,
 } from './neon.ts';
 import { logger, errMessage } from './logger.ts';
+import { repairConvertedEventDuplicates } from './migrations/repairConvertedEvents.ts';
 import type { Row } from './rows.ts';
 
 /** A handle to the local SQLite (libsql) database. */
@@ -112,6 +113,14 @@ async function initDb(): Promise<Db> {
   }
 
   dbInstance = local;
+
+  const repair = repairConvertedEventDuplicates({ queryAll, run });
+  if (isNeonConfigured() && isCloudSynced && (repair.dedupedCount > 0 || repair.restoredFromTrashCount > 0)) {
+    await flushNeonWrites().catch((err) => {
+      logger.warn('Could not flush converted-event repair writes to Neon:', errMessage(err) || err);
+    });
+  }
+
   return local;
 }
 

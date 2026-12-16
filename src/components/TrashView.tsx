@@ -7,12 +7,18 @@ import { useFeedback } from './ui/Feedback.tsx';
 
 interface TrashItem {
   id: string;
+  itemType?: 'post' | 'album';
+  isEvent?: boolean;
   caption?: string | null;
   deleted_at: string;
   files?: { thumbUrl?: string; viewUrl?: string }[];
 }
 
-export const TrashView: React.FC = () => {
+interface TrashViewProps {
+  onRestored?: () => void;
+}
+
+export const TrashView: React.FC<TrashViewProps> = ({ onRestored }) => {
   const { toast } = useFeedback();
   const [trashItems, setTrashItems] = useState<TrashItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -49,11 +55,15 @@ export const TrashView: React.FC = () => {
     fetchTrash();
   }, []);
 
-  const handleRestore = async (postId: string) => {
-    setBusyId(postId);
+  const handleRestore = async (item: TrashItem) => {
+    setBusyId(item.id);
     try {
-      const res = await apiFetch(`/api/posts/${postId}/restore`, { method: 'POST' });
-      if (res.ok) fetchTrash();
+      const endpoint = item.itemType === 'album' ? `/api/albums/${item.id}/restore` : `/api/posts/${item.id}/restore`;
+      const res = await apiFetch(endpoint, { method: 'POST' });
+      if (res.ok) {
+        fetchTrash();
+        onRestored?.();
+      }
     } catch (err) {
       console.error('Restore from trash failed', err);
       toast('Could not restore the item. Please try again.', 'error');
@@ -66,7 +76,8 @@ export const TrashView: React.FC = () => {
     if (!pendingDelete) return;
     setBusyId(pendingDelete.id);
     try {
-      const res = await apiFetch(`/api/posts/${pendingDelete.id}`, {
+      const endpoint = pendingDelete.itemType === 'album' ? `/api/albums/${pendingDelete.id}` : `/api/posts/${pendingDelete.id}`;
+      const res = await apiFetch(endpoint, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ permanent: true }),
@@ -170,7 +181,16 @@ export const TrashView: React.FC = () => {
                 </div>
 
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-[12.5px] font-semibold">{item.caption || 'Untitled memory'}</p>
+                  <div className="flex items-center gap-2">
+                    <p className="truncate text-[12.5px] font-semibold">
+                      {item.caption || (item.itemType === 'album' ? 'Untitled collection' : 'Untitled memory')}
+                    </p>
+                    {item.itemType === 'album' && (
+                      <span className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-[var(--accent-amber)]">
+                        {item.isEvent ? 'Event' : 'Collection'}
+                      </span>
+                    )}
+                  </div>
                   <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-[var(--text-muted)]">
                     <span>Deleted {relativeTime(item.deleted_at)}</span>
                     <span aria-hidden>·</span>
@@ -185,7 +205,7 @@ export const TrashView: React.FC = () => {
                 <div className="ml-auto flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => handleRestore(item.id)}
+                    onClick={() => handleRestore(item)}
                     disabled={busyId === item.id}
                     className="btn btn-soft btn-sm"
                   >

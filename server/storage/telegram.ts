@@ -639,9 +639,16 @@ export class TelegramStorageAdapter implements StorageAdapter {
       );
     }
 
+    const multiBotPreferred =
+      botApiEnabled &&
+      this.bots.length >= 2 &&
+      this.isSplittingEnabled() &&
+      process.env.TELEGRAM_PREFER_MTPROTO !== 'true';
+
     const useMtproto =
       mtprotoEnabled &&
-      (!botApiEnabled || (!this.isCustomBotApi && fileSize > BOT_API_LANE_THRESHOLD));
+      (!botApiEnabled ||
+        (!this.isCustomBotApi && !multiBotPreferred && fileSize > BOT_API_LANE_THRESHOLD));
 
     const lane = useMtproto
       ? this.mtproto.getMode() === 'external'

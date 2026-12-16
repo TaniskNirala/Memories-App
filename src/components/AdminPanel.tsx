@@ -1391,7 +1391,9 @@ const AdminPanelInner: React.FC = () => {
                 {storageStatus.backend === 'telegram' && (
                   <>
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[var(--text-muted)] font-medium">Bot API Lane (≤ 15 MB)</span>
+                      <span className="text-[var(--text-muted)] font-medium">
+                        {storageStatus.splitUploadsEnabled ? 'Bot API Lane' : 'Bot API Lane (≤ 15 MB)'}
+                      </span>
                       <span className={`font-semibold ${storageStatus.botApiEnabled ? 'text-[var(--tone-emerald-fg)]' : 'text-[var(--text-muted)]'}`}>
                         {storageStatus.botApiEnabled
                           ? storageStatus.customBotApiUrl

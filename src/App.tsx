@@ -881,7 +881,7 @@ const MainContent: React.FC = () => {
           {currentTab === 'admin' && isAdmin && <AdminPanel />}
 
           {/* TAB: TRASH BIN */}
-          {currentTab === 'trash' && <TrashView />}
+          {currentTab === 'trash' && <TrashView onRestored={() => fetchFeed(true)} />}
 
           {/* TAB: PROFILE & SETTINGS */}
           {currentTab === 'profile' && <ProfilePage />}

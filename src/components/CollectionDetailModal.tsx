@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, Calendar, MapPin, Users, Plus, Check, Trash2, Eye, EyeOff, Sparkles, Shield, AlertTriangle, Play, Music } from 'lucide-react';
+import { X, Calendar, MapPin, Users, Plus, Check, CheckCircle2, Trash2, Eye, EyeOff, Sparkles, Shield, AlertTriangle, Play, Music } from 'lucide-react';
 import { EventAttendee, EventNote, Group, FeedItem } from '../types/index.ts';
 import { useAuth, apiFetch } from '../context/AuthContext.tsx';
 import { AddPhotosToAlbumModal } from './AddPhotosToAlbumModal.tsx';
@@ -9,7 +9,7 @@ import { isLivePhotoMedia } from '../utils/livePhoto.ts';
 import { withCompatParam, triggerVideoCompatFallback } from '../utils/mediaCompat.ts';
 import { TgDeletedBadge } from './TgDeletedBadge.tsx';
 import { LivePhotoBadge } from './LivePhotoPlayer.tsx';
-import { Avatar } from './ui/kit.tsx';
+import { Avatar, Modal, ModalHeader } from './ui/kit.tsx';
 import { useFeedback } from './ui/Feedback.tsx';
 
 interface CollectionDetailModalProps {
@@ -787,46 +787,59 @@ export const CollectionDetailModal: React.FC<CollectionDetailModalProps> = ({
       )}
 
       {/* Delete Event Confirmation Modal */}
-      {showDeleteConfirm && (
-        <div
-          className="scrim z-60"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !isDeleting) setShowDeleteConfirm(false);
-          }}
-        >
-          <div className="w-full max-w-sm bg-[var(--bg-card)] border border-rose-500/30 rounded-3xl p-5 text-center shadow-2xl space-y-4">
-            <div className="w-12 h-12 rounded-full bg-rose-500/15 border border-rose-500/30 text-rose-500 flex items-center justify-center mx-auto shadow-sm">
-              <Trash2 className="w-6 h-6" />
-            </div>
-            <div>
-              <h4 className="font-display font-bold text-base text-[var(--text-primary)]">
-                Delete "{collection?.title || 'Event'}"?
-              </h4>
-              <p className="text-xs text-[var(--text-muted)] mt-1.5 leading-relaxed">
-                Are you sure you want to delete this event? Memories inside will remain safely in your personal library.
-              </p>
-            </div>
-            <div className="flex gap-2.5 pt-1">
-              <button
-                type="button"
-                onClick={() => setShowDeleteConfirm(false)}
-                disabled={isDeleting}
-                className="flex-1 py-2 rounded-xl bg-[var(--bg-surface)] hover:bg-[var(--bg-surface-elevated)] text-xs font-semibold text-[var(--text-secondary)] border border-[var(--border-color)] transition"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDeleteEvent(true)}
-                disabled={isDeleting}
-                className="flex-1 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-semibold text-white shadow-md transition disabled:opacity-50"
-              >
-                {isDeleting ? 'Deleting...' : 'Delete Event'}
-              </button>
-            </div>
+      <Modal
+        open={showDeleteConfirm}
+        onClose={() => !isDeleting && setShowDeleteConfirm(false)}
+        size="sm"
+        label="Delete event"
+      >
+        <ModalHeader
+          icon={<Trash2 className="h-4 w-4" />}
+          eyebrow="Remove"
+          title={`Remove “${collection?.title || 'Event'}”?`}
+          onClose={() => !isDeleting && setShowDeleteConfirm(false)}
+        />
+        <div className="space-y-2.5 p-5">
+          <button
+            type="button"
+            onClick={() => handleDeleteEvent(false)}
+            disabled={isDeleting}
+            className="flex w-full items-start gap-3 rounded-2xl border border-[var(--border-color)] bg-[var(--bg-surface)] px-3.5 py-3 text-left transition hover:border-[var(--accent-amber)]/50 disabled:opacity-50"
+          >
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-amber)]" />
+            <span>
+              <span className="block text-[12px] font-bold">Move to trash</span>
+              <span className="block text-[10.5px] text-[var(--text-muted)]">Recoverable for 30 days</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleDeleteEvent(true)}
+            disabled={isDeleting}
+            className="tone-rose flex w-full items-start gap-3 rounded-2xl border px-3.5 py-3 text-left transition hover:opacity-90 disabled:opacity-50"
+          >
+            <X className="mt-0.5 h-4 w-4 shrink-0 text-[var(--tone-rose-fg)]" />
+            <span>
+              <span className="block text-[12px] font-bold text-[var(--tone-rose-fg)]">
+                {isDeleting ? 'Deleting…' : 'Delete forever'}
+              </span>
+              <span className="block text-[10.5px] text-[var(--tone-rose-muted)]">Removes event immediately</span>
+            </span>
+          </button>
+
+          <div className="flex justify-end pt-1">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => setShowDeleteConfirm(false)}
+              disabled={isDeleting}
+            >
+              Cancel
+            </button>
           </div>
         </div>
-      )}
+      </Modal>
     </div>
   );
 };

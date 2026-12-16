@@ -90,7 +90,7 @@ const AdminPanelInner: React.FC = () => {
     ok: boolean;
     summary: string;
     lanes?: {
-      botApi?: { enabled: boolean; ok: boolean; botUsername?: string; channelTitle?: string; customServer?: boolean; error?: string };
+      botApi?: { enabled: boolean; ok: boolean; botCount?: number; botUsername?: string; channelTitle?: string; customServer?: boolean; error?: string };
       mtproto?: { enabled: boolean; mode: 'embedded' | 'external'; ok: boolean; connected?: boolean; channelTitle?: string; error?: string };
       b2Fallback?: { enabled: boolean; ok: boolean; objectCount?: number; error?: string };
     };
@@ -1395,14 +1395,18 @@ const AdminPanelInner: React.FC = () => {
                       <span className={`font-semibold ${storageStatus.botApiEnabled ? 'text-[var(--tone-emerald-fg)]' : 'text-[var(--text-muted)]'}`}>
                         {storageStatus.botApiEnabled
                           ? storageStatus.customBotApiUrl
-                            ? 'Enabled (Custom Server)'
-                            : 'Enabled (Standard)'
+                            ? (storageStatus.botCount || 1) > 1
+                              ? `Enabled (Custom Server • ${storageStatus.botCount} Bots)`
+                              : 'Enabled (Custom Server)'
+                            : (storageStatus.botCount || 1) > 1
+                              ? `Enabled (${storageStatus.botCount} Bots Pooled)`
+                              : 'Enabled (Standard)'
                           : 'Disabled'}
                       </span>
                     </div>
 
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[var(--text-muted)] font-medium">MTProto Lane (Up to 2 GB)</span>
+                      <span className="text-[var(--text-muted)] font-medium">MTProto Lane (Single ≤ 2 GB)</span>
                       <span className={`font-semibold ${storageStatus.mtprotoEnabled ? 'text-[var(--tone-emerald-fg)]' : 'text-[var(--text-muted)]'}`}>
                         {storageStatus.mtprotoEnabled
                           ? storageStatus.mtprotoMode === 'external'
@@ -1422,6 +1426,13 @@ const AdminPanelInner: React.FC = () => {
                         </span>
                       </div>
                     )}
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-muted)] font-medium">Auto-Split Uploads</span>
+                      <span className={`font-semibold ${storageStatus.splitUploadsEnabled ? 'text-[var(--tone-emerald-fg)]' : 'text-[var(--text-muted)]'}`}>
+                        {storageStatus.splitUploadsEnabled ? 'Active (Fast Stream Rejoin)' : 'Disabled'}
+                      </span>
+                    </div>
 
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[var(--text-muted)] font-medium">Deletion Policy</span>
@@ -1465,8 +1476,8 @@ const AdminPanelInner: React.FC = () => {
                   </div>
                   {storageTestResult.lanes?.botApi?.enabled && (
                     <div className="text-[10px] font-mono text-[var(--text-secondary)] pl-5">
-                      Bot API: {storageTestResult.lanes.botApi.ok ? 'OK' : 'Error'}
-                      {storageTestResult.lanes.botApi.botUsername ? ` (@${storageTestResult.lanes.botApi.botUsername})` : ''}
+                      Bot API{(storageTestResult.lanes.botApi.botCount || 1) > 1 ? ` (${storageTestResult.lanes.botApi.botCount} bots)` : ''}: {storageTestResult.lanes.botApi.ok ? 'OK' : 'Error'}
+                      {storageTestResult.lanes.botApi.botUsername ? ` (${storageTestResult.lanes.botApi.botUsername})` : ''}
                       {storageTestResult.lanes.botApi.channelTitle ? ` → ${storageTestResult.lanes.botApi.channelTitle}` : ''}
                       {storageTestResult.lanes.botApi.error ? ` — ${storageTestResult.lanes.botApi.error}` : ''}
                     </div>

@@ -288,6 +288,7 @@ function sanitizeLiveVideoKey(raw: unknown, userId: string, isAdmin: boolean): s
   if (isAdmin) return trimmed;
   if (trimmed.startsWith(`posts/${userId}/`)) return trimmed;
   if (/^tgmsg:\d+\/[^/]+$/.test(trimmed)) return trimmed;
+  if (/^tgparts:[A-Za-z0-9_-]{6,64}\/[^/]+$/.test(trimmed)) return trimmed;
   return null;
 }
 

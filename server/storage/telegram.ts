@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { Readable } from 'stream';
+import { PassThrough, Readable } from 'stream';
 import type { Request, Response } from 'express';
 import {
   StorageAdapter,
@@ -19,6 +19,29 @@ import {
 } from './telegram-mtproto.ts';
 import { needsImageConversion, readFileHeader, serveImageAsJpeg } from '../media/heic.ts';
 import { resolveMaxUploadLimit } from '../limits.ts';
+import {
+  SplitManifestStore,
+  TelegramSplitManifest,
+  TelegramSplitPart,
+  TelegramSplitPlan,
+  chooseTelegramSplitPlan,
+  computeSplitSlices,
+  copyFileByteRangeToTemp,
+  formatTelegramSplitKey,
+  generateManifestId,
+  isTelegramSplitKey,
+  parseTelegramSplitKey,
+  readFileByteRange,
+  resolveHttpRangeHeader,
+} from './telegram-split.ts';
+import { DbSplitManifestStore } from './telegram-split-store.ts';
+import {
+  TelegramBotSlot,
+  createTelegramBotPool,
+  parseTelegramBotTokens,
+  redactBotTokens,
+  selectBotSlotForUpload,
+} from './telegram-bots.ts';
 
 const OFFICIAL_BOT_API_BASE = 'https://api.telegram.org';
 const BOT_API_LANE_THRESHOLD = 15 * 1024 * 1024; // 15 MB (NotaForge dual-lane split, safely below 20 MB getFile limit)
@@ -28,6 +51,8 @@ const LOCAL_CACHE_MAX_SIZE = 15 * 1024 * 1024; // Cache images/files <= 15 MB on
 
 export interface TelegramStorageConfig {
   botToken?: string;
+  botTokens?: string[];
+  botTokensRaw?: string;
   chatId?: string;
   botApiBaseUrl?: string;
   apiId?: number;
@@ -35,32 +60,66 @@ export interface TelegramStorageConfig {
   session?: string;
   mtprotoServerUrl?: string;
   cacheDir?: string;
+  manifestStore?: SplitManifestStore;
+  splitEnabled?: boolean;
 }
 
 export function isTelegramKey(storageKey: string): boolean {
   const k = (storageKey || '').trim().replace(/^\/+/, '');
-  return k.startsWith('tg:') || k.startsWith('tgmsg:');
+  return k.startsWith('tg:') || k.startsWith('tgmsg:') || isTelegramSplitKey(k);
 }
 
 export function parseTelegramKey(
   storageKey: string
-): { lane: 'bot'; fileId: string; msgId?: number; fileName: string } | { lane: 'mtproto'; msgId: number; fileName: string } | null {
+):
+  | { lane: 'bot'; fileId: string; msgId?: number; botIndex: number; fileName: string }
+  | { lane: 'mtproto'; msgId: number; fileName: string }
+  | { lane: 'split'; manifestId: string; fileName: string }
+  | null {
   const clean = (storageKey || '').trim().replace(/^\/+/, '');
   if (clean.startsWith('tg:')) {
     const rest = clean.slice(3);
     const slashIdx = rest.indexOf('/');
     const idPart = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
     const fileName = slashIdx >= 0 ? rest.slice(slashIdx + 1) : 'file.bin';
-    // New keys: tg:<file_id>@<message_id>/<name>  (message_id lets us detect deletion in the channel)
-    // Legacy keys: tg:<file_id>/<name>
+    // Supported Bot API keys:
+    //   tg:<file_id>@<message_id>:<bot_index>/<name>
+    //   tg:<file_id>@<message_id>/<name>          (bot_index defaults to 0)
+    //   tg:<file_id>:<bot_index>/<name>
+    //   tg:<file_id>/<name>                       (legacy, bot_index = 0)
     const atIdx = idPart.indexOf('@');
-    const fileId = atIdx >= 0 ? idPart.slice(0, atIdx) : idPart;
-    const msgIdRaw = atIdx >= 0 ? parseInt(idPart.slice(atIdx + 1), 10) : NaN;
+    let fileId = '';
+    let msgId: number | undefined;
+    let botIndex = 0;
+
+    if (atIdx >= 0) {
+      fileId = idPart.slice(0, atIdx);
+      const afterAt = idPart.slice(atIdx + 1);
+      const colonIdx = afterAt.indexOf(':');
+      const msgStr = colonIdx >= 0 ? afterAt.slice(0, colonIdx) : afterAt;
+      const msgNum = parseInt(msgStr, 10);
+      if (Number.isFinite(msgNum) && msgNum > 0) msgId = msgNum;
+      if (colonIdx >= 0) {
+        const botNum = parseInt(afterAt.slice(colonIdx + 1), 10);
+        if (Number.isFinite(botNum) && botNum >= 0) botIndex = botNum;
+      }
+    } else {
+      const colonIdx = idPart.indexOf(':');
+      if (colonIdx >= 0) {
+        fileId = idPart.slice(0, colonIdx);
+        const botNum = parseInt(idPart.slice(colonIdx + 1), 10);
+        if (Number.isFinite(botNum) && botNum >= 0) botIndex = botNum;
+      } else {
+        fileId = idPart;
+      }
+    }
+
     if (!fileId) return null;
     return {
       lane: 'bot',
       fileId,
-      msgId: Number.isFinite(msgIdRaw) && msgIdRaw > 0 ? msgIdRaw : undefined,
+      msgId,
+      botIndex,
       fileName: sanitizeFileName(fileName),
     };
   }
@@ -73,31 +132,43 @@ export function parseTelegramKey(
     if (!msgId || Number.isNaN(msgId)) return null;
     return { lane: 'mtproto', msgId, fileName: sanitizeFileName(fileName) };
   }
+  const splitParsed = parseTelegramSplitKey(clean);
+  if (splitParsed) {
+    return {
+      lane: 'split',
+      manifestId: splitParsed.manifestId,
+      fileName: splitParsed.fileName,
+    };
+  }
   return null;
 }
 
 /**
- * NotaForge Dual-Lane Telegram Storage Adapter:
- * - Lane 1 (Bot API): Fast uncompressed `sendDocument` for files <= 15 MB with 429 retry queue & Range forwarding.
- * - Lane 2 (MTProto): GramJS (embedded or external NotaForge server) for files > 15 MB up to 2 GB with 8-worker uploads & HTTP 206 streaming.
+ * NotaForge Dual-Lane + Multi-Bot + Multi-Part Split Telegram Storage Adapter:
+ * - Lane 1 (Bot API): Fast uncompressed `sendDocument` for files <= 15 MB with multi-bot pooling, 429 retry queue & Range forwarding.
+ * - Lane 2 (MTProto): GramJS (embedded or external NotaForge server) for files > 15 MB with 8-worker uploads & HTTP 206 streaming.
+ * - Auto-Split (`tgparts:`): Large files are automatically split into Telegram-safe parts, uploaded in parallel across pooled bots
+ *   or MTProto workers, and rejoined on-the-fly with HTTP 206 Byte-Range seeking + parallel lookahead prefetching.
  * - Archive-on-Delete: Deleting in Nest clears local cache while keeping Telegram channel messages intact as a permanent backup archive.
  */
 export class TelegramStorageAdapter implements StorageAdapter {
-  private readonly botToken: string;
+  private readonly bots: TelegramBotSlot[];
+  private readonly botCursor = { nextIndex: 0 };
   private readonly chatId: string;
   private readonly botApiBase: string;
   private readonly isCustomBotApi: boolean;
   private readonly cacheDir: string;
   private readonly mtproto: TelegramMtprotoClient;
-
-  // 45-min in-memory cache of Telegram Bot API file_path lookups
-  private filePathCache: Map<string, { filePath: string; expiresAt: number }> = new Map();
-
-  // Serialized upload queue to smoothly pace Bot API sendDocument bursts & respect 429 retry_after
-  private botUploadChain: Promise<any> = Promise.resolve();
+  private readonly manifestStore: SplitManifestStore;
+  private readonly splitEnabledOverride?: boolean;
 
   constructor(config: TelegramStorageConfig) {
-    this.botToken = (config.botToken || '').trim();
+    const combinedExtraTokens = [
+      ...(config.botTokens || []),
+      ...(config.botTokensRaw ? [config.botTokensRaw] : []),
+    ].join('\n');
+    const tokens = parseTelegramBotTokens(config.botToken, combinedExtraTokens);
+    this.bots = createTelegramBotPool(tokens);
     this.chatId = (config.chatId || '').trim();
 
     const parsedBase = parseTelegramServerUrl(config.botApiBaseUrl);
@@ -109,6 +180,9 @@ export class TelegramStorageAdapter implements StorageAdapter {
       fs.mkdirSync(this.cacheDir, { recursive: true });
     }
 
+    this.manifestStore = config.manifestStore || new DbSplitManifestStore();
+    this.splitEnabledOverride = config.splitEnabled;
+
     this.mtproto = new TelegramMtprotoClient({
       apiId: config.apiId,
       apiHash: config.apiHash,
@@ -118,17 +192,32 @@ export class TelegramStorageAdapter implements StorageAdapter {
     });
   }
 
+  public getBotCount(): number {
+    return this.bots.length;
+  }
+
+  private getBotSlot(botIndex = 0): TelegramBotSlot | undefined {
+    if (!Number.isInteger(botIndex) || botIndex < 0 || botIndex >= this.bots.length) {
+      return undefined;
+    }
+    return this.bots[botIndex];
+  }
+
   public hasBotApi(): boolean {
-    return Boolean(this.botToken && this.chatId);
+    return this.bots.length > 0 && Boolean(this.chatId);
   }
 
   public hasMtproto(): boolean {
     return this.mtproto.isEnabled();
   }
 
+  public isSplittingEnabled(): boolean {
+    if (this.splitEnabledOverride !== undefined) return this.splitEnabledOverride;
+    return process.env.TELEGRAM_SPLIT_ENABLED !== 'false';
+  }
+
   private redactSecret(msg: string): string {
-    if (!this.botToken) return msg;
-    return msg.split(this.botToken).join('[REDACTED_BOT_TOKEN]');
+    return redactBotTokens(msg, this.bots);
   }
 
   /**
@@ -167,13 +256,32 @@ export class TelegramStorageAdapter implements StorageAdapter {
 
   public getCapabilities(): StorageCapabilities {
     const botApiEnabled = this.hasBotApi();
+    const botCount = this.bots.length;
     const mtprotoEnabled = this.hasMtproto();
     const mtprotoMode = this.mtproto.getMode();
+    const splitEnabled = this.isSplittingEnabled() && (botApiEnabled || mtprotoEnabled);
 
     let mode = 'Telegram Cloud';
-    if (botApiEnabled && mtprotoEnabled) mode = 'Telegram Dual-Lane (Bot API + MTProto)';
-    else if (mtprotoEnabled) mode = mtprotoMode === 'external' ? 'Telegram MTProto (External Server)' : 'Telegram MTProto (Embedded)';
-    else if (botApiEnabled) mode = this.isCustomBotApi ? 'Telegram Bot API (Custom Server)' : 'Telegram Bot API';
+    if (botApiEnabled && mtprotoEnabled) {
+      mode =
+        botCount > 1
+          ? `Telegram Dual-Lane (${botCount} Bots + MTProto)`
+          : 'Telegram Dual-Lane (Bot API + MTProto)';
+    } else if (mtprotoEnabled) {
+      mode =
+        mtprotoMode === 'external'
+          ? 'Telegram MTProto (External Server)'
+          : 'Telegram MTProto (Embedded)';
+    } else if (botApiEnabled) {
+      if (this.isCustomBotApi) {
+        mode =
+          botCount > 1
+            ? `Telegram Bot API (Custom Server • ${botCount} Bots)`
+            : 'Telegram Bot API (Custom Server)';
+      } else {
+        mode = botCount > 1 ? `Telegram Bot API (${botCount} Bots Pooled)` : 'Telegram Bot API';
+      }
+    }
 
     const { maxFileSizeBytes, maxFileSizeLabel } = resolveMaxUploadLimit({
       backend: 'telegram',
@@ -181,6 +289,7 @@ export class TelegramStorageAdapter implements StorageAdapter {
       mtprotoEnabled,
       customBotApiUrl: this.isCustomBotApi,
       telegramPremium: process.env.TELEGRAM_PREMIUM === 'true',
+      splitEnabled,
     });
 
     return {
@@ -189,10 +298,12 @@ export class TelegramStorageAdapter implements StorageAdapter {
       maxFileSizeBytes,
       maxFileSizeLabel,
       botApiEnabled,
+      botCount,
       mtprotoEnabled,
       mtprotoMode,
       customBotApiUrl: this.isCustomBotApi,
       b2FallbackEnabled: false,
+      splitUploadsEnabled: splitEnabled,
       archiveOnDelete: true,
       mtprotoConnected: mtprotoEnabled ? this.mtproto.isConnected() : undefined,
       channelTitle: this.mtproto.getChannelTitle(),
@@ -214,38 +325,57 @@ export class TelegramStorageAdapter implements StorageAdapter {
 
   async getSignedViewUrl(storageKey: string): Promise<string> {
     // Always proxy through server so Telegram bot tokens and MTProto sessions never reach browsers.
-    // For MTProto keys (tgmsg:<msgId>/<fileName>), use NotaForge-style path ending with the real filename
-    // so HTML5 <video> players on Chrome, Safari, iOS, and Android stream and seek reliably.
+    // Use clean path URLs ending with the real filename for HTML5 <video> players on Chrome, Safari, iOS, and Android.
     const parsed = parseTelegramKey(storageKey);
     if (parsed && parsed.lane === 'mtproto') {
       return `/api/storage/file/${parsed.msgId}/${encodeURIComponent(parsed.fileName)}`;
+    }
+    if (parsed && parsed.lane === 'split') {
+      return `/api/storage/split/${encodeURIComponent(parsed.manifestId)}/${encodeURIComponent(parsed.fileName)}`;
     }
     return `/api/storage/view?key=${encodeURIComponent(storageKey)}`;
   }
 
   /**
    * Detects media whose Telegram message was deleted from the channel.
-   * - MTProto keys (`tgmsg:`) are checked in batches via getMessages (embedded MTProto only).
-   * - Bot API keys carrying a message id (`tg:<file_id>@<msg_id>/name`) are probed with a no-op
-   *   editMessageCaption: "message is not modified" => still there, "message to edit not found" => deleted.
-   * - Legacy Bot API keys without a message id can't be checked and stay 'unknown'.
-   * Anything ambiguous (network errors, rate limits, missing rights) is 'unknown', never 'deleted'.
+   * Expands split `tgparts:` manifests so deletion of any part flags the whole file cleanly.
    */
   async checkTelegramExistence(storageKeys: string[]): Promise<Record<string, TelegramExistence>> {
     const out: Record<string, TelegramExistence> = {};
     const mtprotoKeys = new Map<number, string[]>();
-    const botChecks: { key: string; msgId: number; fileName: string }[] = [];
+    const botChecks: { key: string; msgId: number; botIndex: number; fileName: string }[] = [];
+    const splitManifests = new Map<string, string[]>(); // parentSplitKey -> [partKey...]
 
-    for (const key of storageKeys) {
+    const enqueueLeafKey = (key: string) => {
       out[key] = 'unknown';
       const parsed = parseTelegramKey(key);
-      if (!parsed) continue;
+      if (!parsed || parsed.lane === 'split') return;
       if (parsed.lane === 'mtproto') {
         const list = mtprotoKeys.get(parsed.msgId) || [];
         list.push(key);
         mtprotoKeys.set(parsed.msgId, list);
       } else if (parsed.msgId) {
-        botChecks.push({ key, msgId: parsed.msgId, fileName: parsed.fileName });
+        botChecks.push({
+          key,
+          msgId: parsed.msgId,
+          botIndex: parsed.botIndex,
+          fileName: parsed.fileName,
+        });
+      }
+    };
+
+    for (const key of storageKeys) {
+      out[key] = 'unknown';
+      const parsed = parseTelegramKey(key);
+      if (!parsed) continue;
+      if (parsed.lane === 'split') {
+        const manifest = this.manifestStore.get(parsed.manifestId);
+        if (!manifest || manifest.parts.length === 0) continue;
+        const partKeys = manifest.parts.map((p) => p.storageKey);
+        splitManifests.set(key, partKeys);
+        for (const pk of partKeys) enqueueLeafKey(pk);
+      } else {
+        enqueueLeafKey(key);
       }
     }
 
@@ -261,8 +391,10 @@ export class TelegramStorageAdapter implements StorageAdapter {
 
     if (botChecks.length > 0 && this.hasBotApi()) {
       for (const check of botChecks) {
+        const slot = this.getBotSlot(check.botIndex) || this.bots[0];
+        if (!slot) continue;
         try {
-          const res = await fetch(`${this.botApiBase}/bot${this.botToken}/editMessageCaption`, {
+          const res = await fetch(`${this.botApiBase}/bot${slot.token}/editMessageCaption`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -273,7 +405,11 @@ export class TelegramStorageAdapter implements StorageAdapter {
             signal: AbortSignal.timeout(10000),
           });
           const json: any = await res.json().catch(() => ({}));
-          if (res.status === 429 || json?.error_code === 429) break; // back off; try again next cycle
+          if (res.status === 429 || json?.error_code === 429) {
+            const retryAfterSec = Number(json?.parameters?.retry_after) || 3;
+            slot.cooldownUntil = Math.max(slot.cooldownUntil, Date.now() + (retryAfterSec + 0.5) * 1000);
+            break; // back off; try again next cycle
+          }
           if (json?.ok) {
             out[check.key] = 'exists';
             continue;
@@ -287,7 +423,18 @@ export class TelegramStorageAdapter implements StorageAdapter {
         } catch {
           // network hiccup => unknown
         }
-        await new Promise((r) => setTimeout(r, 350)); // gentle pacing
+        await new Promise((r) => setTimeout(r, 250)); // gentle pacing
+      }
+    }
+
+    for (const [splitKey, partKeys] of splitManifests) {
+      const states = partKeys.map((pk) => out[pk] || 'unknown');
+      if (states.some((s) => s === 'deleted')) {
+        out[splitKey] = 'deleted';
+      } else if (states.every((s) => s === 'exists')) {
+        out[splitKey] = 'exists';
+      } else {
+        out[splitKey] = 'unknown';
       }
     }
 
@@ -309,9 +456,170 @@ export class TelegramStorageAdapter implements StorageAdapter {
   }
 
   /**
-   * Uploads an uncompressed Document to Telegram via the optimal lane:
-   * - Files > 15 MB (or when Bot API isn't configured): MTProto lane (up to 2 GB, 8 parallel workers)
-   * - Files <= 15 MB (when Bot API is configured): Bot API lane (fast sendDocument + 429 retry)
+   * Splits a file into Telegram-safe parts, uploads them (concurrently for MTProto, rate-paced for Bot API),
+   * saves the durable split manifest, and returns `tgparts:<manifestId>/<safeName>`.
+   */
+  private async putSplitObject(
+    plan: TelegramSplitPlan,
+    safeName: string,
+    contentType: string,
+    fileSize: number,
+    data: Buffer,
+    filePath: string | undefined,
+    onProgress?: (pct: number) => void
+  ): Promise<string> {
+    if (!this.hasBotApi() && !this.hasMtproto()) {
+      throw new Error('Telegram storage is not configured.');
+    }
+
+    const totalParts = plan.parts.length;
+    const partProgress = new Float64Array(totalParts);
+    const reportOverallProgress = () => {
+      if (!onProgress || fileSize <= 0) return;
+      let weighted = 0;
+      for (let i = 0; i < totalParts; i++) {
+        weighted += partProgress[i] * plan.parts[i].size;
+      }
+      const pct = Math.min(99, Math.max(1, Math.round((weighted / fileSize) * 100)));
+      onProgress(pct);
+    };
+
+    const uploadedParts: TelegramSplitPart[] = new Array(totalParts);
+    const mime = resolveMimeType(contentType, safeName);
+
+    if (plan.lane === 'bot') {
+      // Distribute parts concurrently across all pooled bot tokens (each bot has its own serialized 429 queue)
+      const botConcurrency = Math.min(Math.max(1, this.bots.length), totalParts, 6);
+      let cursor = 0;
+
+      await Promise.all(
+        Array.from({ length: botConcurrency }, async () => {
+          while (true) {
+            const idx = cursor++;
+            if (idx >= totalParts) break;
+            const part = plan.parts[idx];
+            const partBuf =
+              filePath && fs.existsSync(filePath)
+                ? await readFileByteRange(filePath, part.offset, part.size)
+                : data.subarray(part.offset, part.offset + part.size);
+
+            const partKey = await this.enqueueBotUpload(
+              partBuf,
+              part.partName,
+              'application/octet-stream',
+              (pct) => {
+                partProgress[idx] = pct / 100;
+                reportOverallProgress();
+              }
+            );
+
+            partProgress[idx] = 1;
+            reportOverallProgress();
+            uploadedParts[idx] = {
+              index: part.index,
+              storageKey: partKey,
+              size: part.size,
+              offset: part.offset,
+            };
+          }
+        })
+      );
+    } else {
+      // MTProto lane (embedded or external): ensure source exists on disk so we slice without RAM spikes
+      let tempFullSource: string | null = null;
+      let sourcePath = filePath;
+      if (!sourcePath || !fs.existsSync(sourcePath)) {
+        tempFullSource = path.join(this.cacheDir, `tmp_src_${Date.now()}_${crypto.randomUUID()}_${safeName}`);
+        fs.writeFileSync(tempFullSource, data);
+        sourcePath = tempFullSource;
+      }
+
+      const concurrency = totalParts >= 2 ? 2 : 1;
+      const workersPerPart = concurrency > 1 ? 4 : 8;
+      let cursor = 0;
+
+      const uploadOnePart = async (idx: number) => {
+        const part = plan.parts[idx];
+        const partTmp = path.join(this.cacheDir, `tmp_part_${Date.now()}_${crypto.randomUUID()}_${part.partName}`);
+        try {
+          await copyFileByteRangeToTemp(sourcePath!, partTmp, part.offset, part.size);
+          let lastErr: unknown;
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+              const res = await this.mtproto.uploadFile(
+                partTmp,
+                part.partName,
+                part.size,
+                (pct) => {
+                  partProgress[idx] = pct / 100;
+                  reportOverallProgress();
+                },
+                { workers: workersPerPart }
+              );
+              partProgress[idx] = 1;
+              reportOverallProgress();
+              uploadedParts[idx] = {
+                index: part.index,
+                storageKey: res.storageKey,
+                size: part.size,
+                offset: part.offset,
+              };
+              lastErr = null;
+              break;
+            } catch (err) {
+              lastErr = err;
+              if (attempt < 3) {
+                await new Promise((r) => setTimeout(r, 1000 * attempt));
+              }
+            }
+          }
+          if (lastErr) throw lastErr;
+        } finally {
+          fs.unlink(partTmp, () => {});
+        }
+      };
+
+      try {
+        await Promise.all(
+          Array.from({ length: concurrency }, async () => {
+            while (true) {
+              const nextIdx = cursor++;
+              if (nextIdx >= totalParts) break;
+              await uploadOnePart(nextIdx);
+            }
+          })
+        );
+      } finally {
+        if (tempFullSource) {
+          fs.unlink(tempFullSource, () => {});
+        }
+      }
+    }
+
+    const manifestId = generateManifestId();
+    const manifest: TelegramSplitManifest = {
+      id: manifestId,
+      fileName: safeName,
+      contentType: mime,
+      totalSize: fileSize,
+      parts: uploadedParts,
+      createdAt: new Date().toISOString(),
+    };
+    this.manifestStore.save(manifest);
+
+    if (fileSize <= LOCAL_CACHE_MAX_SIZE && filePath && fs.existsSync(filePath)) {
+      this.copyFileToLocalCache(formatTelegramSplitKey(manifestId, safeName), filePath, fileSize);
+    }
+    if (onProgress) onProgress(100);
+
+    return formatTelegramSplitKey(manifestId, safeName);
+  }
+
+  /**
+   * Uploads an uncompressed Document to Telegram via the optimal lane,
+   * automatically splitting large files into fast parallel-resilient parts when needed:
+   * - Bot API only: <= 15 MB single sendDocument; > 15 MB auto-split into 15 MB parts (`tgparts:`)
+   * - MTProto: <= threshold single message (`tgmsg:`); larger files auto-split into 48–192 MB parts (`tgparts:`)
    */
   async putObject(
     storageKey: string,
@@ -323,9 +631,46 @@ export class TelegramStorageAdapter implements StorageAdapter {
     const fileSize = options?.fileSize ?? data.length;
     const filePath = options?.filePath;
 
+    const mtprotoEnabled = this.hasMtproto();
+    const botApiEnabled = this.hasBotApi();
+    if (!mtprotoEnabled && !botApiEnabled) {
+      throw new Error(
+        'Telegram storage is not configured. Set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID or MTProto credentials (TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_SESSION, TELEGRAM_CHAT_ID).'
+      );
+    }
+
     const useMtproto =
-      this.hasMtproto() &&
-      (!this.hasBotApi() || (!this.isCustomBotApi && fileSize > BOT_API_LANE_THRESHOLD));
+      mtprotoEnabled &&
+      (!botApiEnabled || (!this.isCustomBotApi && fileSize > BOT_API_LANE_THRESHOLD));
+
+    const lane = useMtproto
+      ? this.mtproto.getMode() === 'external'
+        ? 'mtproto-external'
+        : 'mtproto-embedded'
+      : 'bot';
+
+    const splitPlan = chooseTelegramSplitPlan({
+      fileSize,
+      fileName: safeName,
+      lane,
+      telegramPremium: process.env.TELEGRAM_PREMIUM === 'true',
+      customBotApiUrl: this.isCustomBotApi,
+      splitEnabled: this.isSplittingEnabled(),
+      envThresholdMb: process.env.TELEGRAM_SPLIT_THRESHOLD_MB,
+      envPartMb: process.env.TELEGRAM_SPLIT_PART_MB,
+    });
+
+    if (splitPlan.shouldSplit) {
+      return this.putSplitObject(
+        splitPlan,
+        safeName,
+        contentType,
+        fileSize,
+        data,
+        filePath,
+        options?.onProgress
+      );
+    }
 
     if (useMtproto) {
       let tempPathToClean: string | null = null;
@@ -349,15 +694,9 @@ export class TelegramStorageAdapter implements StorageAdapter {
       }
     }
 
-    if (!this.hasBotApi()) {
-      throw new Error(
-        'Telegram storage is not configured. Set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID or MTProto credentials (TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_SESSION, TELEGRAM_CHAT_ID).'
-      );
-    }
-
     if (!this.isCustomBotApi && fileSize > OFFICIAL_BOT_API_MAX) {
       throw new Error(
-        `File "${safeName}" (${(fileSize / (1024 * 1024)).toFixed(1)} MB) exceeds Telegram Bot API's 20 MB download limit. Configure MTProto (TELEGRAM_API_ID, TELEGRAM_API_HASH, TELEGRAM_SESSION) or a custom TELEGRAM_API_BASE_URL for files up to 2 GB.`
+        `File "${safeName}" (${(fileSize / (1024 * 1024)).toFixed(1)} MB) exceeds Telegram Bot API's 20 MB download limit. Enable TELEGRAM_SPLIT_ENABLED=true or configure MTProto.`
       );
     }
 
@@ -368,7 +707,8 @@ export class TelegramStorageAdapter implements StorageAdapter {
   }
 
   /**
-   * Serializes Bot API sendDocument uploads to avoid burst flood limits and retries HTTP 429 cleanly.
+   * Dispatches a Bot API `sendDocument` upload onto the least-loaded healthy bot slot,
+   * serializing per-bot bursts while allowing N bots to upload concurrently.
    */
   private enqueueBotUpload(
     data: Buffer,
@@ -376,13 +716,28 @@ export class TelegramStorageAdapter implements StorageAdapter {
     contentType: string,
     onProgress?: (pct: number) => void
   ): Promise<string> {
-    const task = this.botUploadChain.then(() => this.sendDocumentViaBotApi(data, fileName, contentType, onProgress));
+    const slot = selectBotSlotForUpload(this.bots, this.botCursor);
+    slot.inFlight += 1;
+
+    const task = slot.uploadChain.then(async () => {
+      try {
+        const waitMs = slot.cooldownUntil - Date.now();
+        if (waitMs > 0) {
+          await new Promise((r) => setTimeout(r, waitMs));
+        }
+        return await this.sendDocumentViaBotApi(slot, data, fileName, contentType, onProgress);
+      } finally {
+        slot.inFlight = Math.max(0, slot.inFlight - 1);
+      }
+    });
+
     // Ensure chain continues even if one upload fails
-    this.botUploadChain = task.catch(() => {});
+    slot.uploadChain = task.catch(() => {});
     return task;
   }
 
   private async sendDocumentViaBotApi(
+    slot: TelegramBotSlot,
     data: Buffer,
     fileName: string,
     contentType: string,
@@ -399,7 +754,7 @@ export class TelegramStorageAdapter implements StorageAdapter {
         formData.append('caption', fileName);
         formData.append('document', new Blob([new Uint8Array(data)], { type: contentType || 'application/octet-stream' }), fileName);
 
-        const res = await fetch(`${this.botApiBase}/bot${this.botToken}/sendDocument`, {
+        const res = await fetch(`${this.botApiBase}/bot${slot.token}/sendDocument`, {
           method: 'POST',
           body: formData,
           signal: AbortSignal.timeout(120_000),
@@ -409,14 +764,18 @@ export class TelegramStorageAdapter implements StorageAdapter {
 
         if (res.status === 429 || json?.error_code === 429) {
           const retryAfterSec = Number(json?.parameters?.retry_after) || 3;
-          console.warn(`⏳ [Telegram Bot API] Rate limit hit; waiting ${retryAfterSec}s before retry (${attempt}/${maxAttempts})...`);
-          await new Promise((r) => setTimeout(r, (retryAfterSec + 0.5) * 1000));
+          const cooldownMs = (retryAfterSec + 0.5) * 1000;
+          slot.cooldownUntil = Math.max(slot.cooldownUntil, Date.now() + cooldownMs);
+          console.warn(
+            `⏳ [Telegram Bot #${slot.index + 1}] Rate limit hit; waiting ${retryAfterSec}s before retry (${attempt}/${maxAttempts})...`
+          );
+          await new Promise((r) => setTimeout(r, cooldownMs));
           continue;
         }
 
         if (!res.ok || !json?.ok) {
           const desc = this.redactSecret(json?.description || `HTTP ${res.status}`);
-          throw new Error(`Telegram sendDocument failed: ${desc}`);
+          throw new Error(`Telegram sendDocument failed (Bot #${slot.index + 1}): ${desc}`);
         }
 
         const doc = json.result?.document || json.result?.video || json.result?.audio || json.result?.photo?.slice(-1)?.[0];
@@ -427,9 +786,10 @@ export class TelegramStorageAdapter implements StorageAdapter {
 
         if (onProgress) onProgress(100);
         const messageId = Number(json.result?.message_id);
+        const botSuffix = slot.index > 0 ? `:${slot.index}` : '';
         return Number.isFinite(messageId) && messageId > 0
-          ? `tg:${fileId}@${messageId}/${fileName}`
-          : `tg:${fileId}/${fileName}`;
+          ? `tg:${fileId}@${messageId}${botSuffix}/${fileName}`
+          : `tg:${fileId}${botSuffix}/${fileName}`;
       } catch (err: any) {
         if (attempt >= maxAttempts) {
           throw new Error(this.redactSecret(err?.message || String(err)));
@@ -441,29 +801,193 @@ export class TelegramStorageAdapter implements StorageAdapter {
     throw new Error('Telegram upload failed after retries');
   }
 
-  private async resolveBotFilePath(fileId: string, forceRefresh = false): Promise<string | null> {
-    if (!this.botToken) return null;
+  private async resolveBotFilePath(
+    fileId: string,
+    botIndex = 0,
+    forceRefresh = false
+  ): Promise<{ slot: TelegramBotSlot; filePath: string } | null> {
+    const slot = this.getBotSlot(botIndex);
+    if (!slot) return null;
 
     if (!forceRefresh) {
-      const cached = this.filePathCache.get(fileId);
+      const cached = slot.filePathCache.get(fileId);
       if (cached && Date.now() < cached.expiresAt) {
-        return cached.filePath;
+        return { slot, filePath: cached.filePath };
       }
     }
 
-    const res = await fetch(`${this.botApiBase}/bot${this.botToken}/getFile?file_id=${encodeURIComponent(fileId)}`);
+    const res = await fetch(`${this.botApiBase}/bot${slot.token}/getFile?file_id=${encodeURIComponent(fileId)}`);
     const json: any = await res.json().catch(() => ({}));
     if (!res.ok || !json?.ok || !json?.result?.file_path) {
-      console.warn('⚠️ [Telegram Bot API] getFile failed:', this.redactSecret(json?.description || `HTTP ${res.status}`));
+      console.warn(
+        `⚠️ [Telegram Bot #${slot.index + 1}] getFile failed:`,
+        this.redactSecret(json?.description || `HTTP ${res.status}`)
+      );
       return null;
     }
 
     const filePath = String(json.result.file_path);
-    this.filePathCache.set(fileId, {
+    slot.filePathCache.set(fileId, {
       filePath,
       expiresAt: Date.now() + FILE_PATH_CACHE_TTL_MS,
     });
-    return filePath;
+    return { slot, filePath };
+  }
+
+  /**
+   * Downloads an exact byte range [localStart, localEnd] from a single Bot API part into a Buffer
+   * (used for zero-latency parallel lookahead prefetching across pooled bots).
+   */
+  private async fetchBotPartSliceBuffer(
+    fileId: string,
+    botIndex: number,
+    localStart: number,
+    localEnd: number,
+    msgId?: number
+  ): Promise<Buffer | null> {
+    const expectedLen = localEnd - localStart + 1;
+    let resolved = await this.resolveBotFilePath(fileId, botIndex);
+
+    if (resolved) {
+      if (this.isCustomBotApi && path.isAbsolute(resolved.filePath) && fs.existsSync(resolved.filePath)) {
+        return readFileByteRange(resolved.filePath, localStart, expectedLen);
+      }
+
+      const doFetch = async (slot: TelegramBotSlot, tgPath: string) => {
+        const url = `${this.botApiBase}/file/bot${slot.token}/${tgPath.replace(/^\/+/, '')}`;
+        return fetch(url, { headers: { Range: `bytes=${localStart}-${localEnd}` } });
+      };
+
+      let res = await doFetch(resolved.slot, resolved.filePath);
+      if (res.status === 404) {
+        resolved = await this.resolveBotFilePath(fileId, botIndex, true);
+        if (resolved) {
+          res = await doFetch(resolved.slot, resolved.filePath);
+        }
+      }
+      if (res.ok || res.status === 206) {
+        const full = Buffer.from(await res.arrayBuffer());
+        if (res.status === 206) {
+          return full.length > expectedLen ? full.subarray(0, expectedLen) : full;
+        }
+        return full.subarray(localStart, localStart + expectedLen);
+      }
+    }
+
+    // Fallback to MTProto via msgId if the owning bot token was removed or failed
+    if (msgId && this.hasMtproto()) {
+      const chunks: Buffer[] = [];
+      const ok = await this.mtproto.streamMessageSlice(
+        msgId,
+        'part.bin',
+        localStart,
+        localEnd,
+        async (chunk) => {
+          chunks.push(chunk);
+        },
+        () => false
+      );
+      if (ok && chunks.length > 0) {
+        return Buffer.concat(chunks);
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Streams an exact byte range [localStart, localEnd] from a Bot API part directly into `onChunk`.
+   */
+  private async streamBotPartSlice(
+    fileId: string,
+    botIndex: number,
+    localStart: number,
+    localEnd: number,
+    onChunk: (buf: Buffer) => Promise<void>,
+    isClosed: () => boolean,
+    msgId?: number
+  ): Promise<boolean> {
+    const expectedLen = localEnd - localStart + 1;
+    let resolved = await this.resolveBotFilePath(fileId, botIndex);
+
+    if (resolved) {
+      if (this.isCustomBotApi && path.isAbsolute(resolved.filePath) && fs.existsSync(resolved.filePath)) {
+        const localFile = resolved.filePath;
+        await new Promise<void>((resolve, reject) => {
+          const rs = fs.createReadStream(localFile, { start: localStart, end: localEnd });
+          let settled = false;
+          const done = (err?: Error) => {
+            if (settled) return;
+            settled = true;
+            if (err) reject(err);
+            else resolve();
+          };
+          rs.on('data', (chunk: string | Buffer) => {
+            if (isClosed()) {
+              rs.destroy();
+              done();
+              return;
+            }
+            rs.pause();
+            onChunk(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+              .then(() => {
+                if (!isClosed()) rs.resume();
+              })
+              .catch(done);
+          });
+          rs.on('end', () => done());
+          rs.on('error', done);
+        });
+        return true;
+      }
+
+      const doFetch = async (slot: TelegramBotSlot, tgPath: string) => {
+        const url = `${this.botApiBase}/file/bot${slot.token}/${tgPath.replace(/^\/+/, '')}`;
+        return fetch(url, { headers: { Range: `bytes=${localStart}-${localEnd}` } });
+      };
+
+      let res = await doFetch(resolved.slot, resolved.filePath);
+      if (res.status === 404) {
+        resolved = await this.resolveBotFilePath(fileId, botIndex, true);
+        if (resolved) {
+          res = await doFetch(resolved.slot, resolved.filePath);
+        }
+      }
+      if ((res.ok || res.status === 206) && res.body) {
+        const reader = res.body.getReader();
+        let toSkip = res.status === 200 ? localStart : 0;
+        let sent = 0;
+
+        try {
+          while (!isClosed() && sent < expectedLen) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            let buf = Buffer.from(value);
+            if (toSkip > 0) {
+              const drop = Math.min(toSkip, buf.length);
+              toSkip -= drop;
+              buf = buf.subarray(drop);
+            }
+            if (buf.length === 0) continue;
+            const remaining = expectedLen - sent;
+            if (buf.length > remaining) buf = buf.subarray(0, remaining);
+            await onChunk(buf);
+            sent += buf.length;
+          }
+        } finally {
+          if (isClosed() || sent >= expectedLen) {
+            reader.cancel().catch(() => {});
+          }
+        }
+        return sent > 0 || expectedLen === 0;
+      }
+    }
+
+    if (msgId && this.hasMtproto()) {
+      return this.mtproto.streamMessageSlice(msgId, 'part.bin', localStart, localEnd, onChunk, isClosed);
+    }
+
+    return false;
   }
 
   /**
@@ -528,7 +1052,172 @@ export class TelegramStorageAdapter implements StorageAdapter {
   }
 
   /**
-   * Streams any Telegram key (`tg:` or `tgmsg:`) directly to an Express response with full Range/206 support and local caching.
+   * Streams a split Telegram manifest (`tgparts:<id>/<name>`) with zero concatenation delay:
+   * maps requested Range bytes onto only the overlapping parts and prefetches the next part while streaming.
+   */
+  private async streamSplitToResponse(
+    storageKey: string,
+    manifestId: string,
+    fileName: string,
+    req: Request,
+    res: Response
+  ): Promise<boolean> {
+    const manifest = this.manifestStore.get(manifestId);
+    if (!manifest || manifest.parts.length === 0) return false;
+
+    const totalSize = manifest.totalSize;
+    const resolution = resolveHttpRangeHeader(req.headers.range, totalSize);
+    if (resolution.status === 416) {
+      res.setHeader('Content-Range', `bytes */${totalSize}`);
+      res.status(416).end();
+      return true;
+    }
+
+    const effectiveName = fileName || manifest.fileName;
+    const mimeType = resolveMimeType(manifest.contentType, effectiveName);
+    const contentLength = resolution.end - resolution.start + 1;
+
+    res.status(resolution.status);
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(sanitizeFileName(effectiveName))}`);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Accept-Ranges', 'bytes');
+    if (resolution.status === 206) {
+      res.setHeader('Content-Range', `bytes ${resolution.start}-${resolution.end}/${totalSize}`);
+    }
+    res.setHeader('Content-Length', String(contentLength));
+
+    if (req.method === 'HEAD') {
+      res.end();
+      return true;
+    }
+
+    const slices = computeSplitSlices(manifest.parts, resolution.start, resolution.end);
+    if (slices.length === 0) {
+      res.end();
+      return true;
+    }
+
+    let closed = false;
+    res.on('close', () => {
+      closed = true;
+    });
+    const isClosed = () => closed;
+
+    const shouldCache =
+      resolution.status === 200 && totalSize > 0 && totalSize <= LOCAL_CACHE_MAX_SIZE;
+    let cacheChunks: Buffer[] | null = shouldCache ? [] : null;
+    let cachedBytes = 0;
+
+    const writeChunk = async (buf: Buffer) => {
+      if (closed || buf.length === 0) return;
+      cachedBytes += buf.length;
+      if (cacheChunks) {
+        if (cachedBytes <= LOCAL_CACHE_MAX_SIZE) {
+          cacheChunks.push(buf);
+        } else {
+          cacheChunks = null;
+        }
+      }
+      const ok = res.write(buf);
+      if (!ok && !closed) {
+        await new Promise<void>((resolve) => {
+          const doneWait = () => {
+            res.off('drain', doneWait);
+            res.off('close', doneWait);
+            resolve();
+          };
+          res.once('drain', doneWait);
+          res.once('close', doneWait);
+        });
+      }
+    };
+
+    // Parallel lookahead prefetch window across pooled Bot API tokens
+    const prefetchWindow = Math.min(Math.max(1, this.bots.length), 4);
+    const prefetched = new Map<number, Promise<Buffer | null>>();
+
+    const schedulePrefetch = (sliceIdx: number) => {
+      if (sliceIdx >= slices.length || closed || prefetched.has(sliceIdx)) return;
+      const s = slices[sliceIdx];
+      const parsedPart = parseTelegramKey(s.part.storageKey);
+      if (parsedPart?.lane === 'bot' && s.length <= 20 * 1024 * 1024) {
+        prefetched.set(
+          sliceIdx,
+          this.fetchBotPartSliceBuffer(
+            parsedPart.fileId,
+            parsedPart.botIndex,
+            s.localStart,
+            s.localEnd,
+            parsedPart.msgId
+          ).catch(() => null)
+        );
+      }
+    };
+
+    try {
+      for (let i = 0; i < slices.length && !closed; i++) {
+        const slice = slices[i];
+        const parsedPart = parseTelegramKey(slice.part.storageKey);
+        if (!parsedPart) {
+          throw new Error(`Invalid Telegram split part key: ${slice.part.storageKey}`);
+        }
+
+        // Pull current prefetch if scheduled, then fill lookahead window
+        const activePrefetch = prefetched.get(i);
+        prefetched.delete(i);
+        for (let k = i + 1; k <= Math.min(slices.length - 1, i + prefetchWindow); k++) {
+          schedulePrefetch(k);
+        }
+
+        if (parsedPart.lane === 'mtproto') {
+          const ok = await this.mtproto.streamMessageSlice(
+            parsedPart.msgId,
+            parsedPart.fileName,
+            slice.localStart,
+            slice.localEnd,
+            writeChunk,
+            isClosed
+          );
+          if (!ok && !closed) {
+            throw new Error(`Failed to stream Telegram MTProto part ${parsedPart.msgId}`);
+          }
+        } else if (parsedPart.lane === 'bot') {
+          if (activePrefetch) {
+            const prefBuf = await activePrefetch;
+            if (prefBuf && !closed) {
+              await writeChunk(prefBuf);
+              continue;
+            }
+          }
+          const ok = await this.streamBotPartSlice(
+            parsedPart.fileId,
+            parsedPart.botIndex,
+            slice.localStart,
+            slice.localEnd,
+            writeChunk,
+            isClosed,
+            parsedPart.msgId
+          );
+          if (!ok && !closed) {
+            throw new Error(`Failed to stream Telegram Bot API part ${parsedPart.fileId}`);
+          }
+        }
+      }
+
+      if (cacheChunks && !closed && cachedBytes === totalSize) {
+        this.saveToLocalCache(storageKey, Buffer.concat(cacheChunks));
+      }
+    } finally {
+      if (!closed) res.end();
+    }
+
+    return true;
+  }
+
+  /**
+   * Streams any Telegram key (`tg:`, `tgmsg:`, or `tgparts:`) directly to an Express response
+   * with full Range/206 support and local caching.
    */
   async streamToResponse(storageKey: string, req: Request, res: Response): Promise<boolean> {
     const parsed = parseTelegramKey(storageKey);
@@ -558,23 +1247,34 @@ export class TelegramStorageAdapter implements StorageAdapter {
       }
     } catch {}
 
-    // 2. MTProto lane (`tgmsg:<msgId>/<fileName>`)
+    // 2. Multi-part split lane (`tgparts:<manifestId>/<fileName>`)
+    if (parsed.lane === 'split') {
+      return this.streamSplitToResponse(storageKey, parsed.manifestId, parsed.fileName, req, res);
+    }
+
+    // 3. MTProto lane (`tgmsg:<msgId>/<fileName>`)
     if (parsed.lane === 'mtproto') {
       return this.mtproto.streamToResponse(parsed.msgId, parsed.fileName, req, res);
     }
 
-    // 3. Bot API lane (`tg:<fileId>/<fileName>`)
-    let filePath = await this.resolveBotFilePath(parsed.fileId);
-    if (!filePath) return false;
+    // 4. Bot API lane (`tg:<fileId>[:botIdx]/<fileName>`)
+    let resolved = await this.resolveBotFilePath(parsed.fileId, parsed.botIndex);
+    if (!resolved) {
+      if (parsed.msgId && this.hasMtproto()) {
+        return this.mtproto.streamToResponse(parsed.msgId, parsed.fileName, req, res);
+      }
+      return false;
+    }
 
     // Support co-located self-hosted Local Bot API Server (`--local` returns an absolute path on disk)
-    if (this.isCustomBotApi && path.isAbsolute(filePath) && fs.existsSync(filePath)) {
+    if (this.isCustomBotApi && path.isAbsolute(resolved.filePath) && fs.existsSync(resolved.filePath)) {
+      const localFile = resolved.filePath;
       if (allowConvert) {
-        const hdr = readFileHeader(filePath, 64);
+        const hdr = readFileHeader(localFile, 64);
         if (hdr && needsImageConversion(hdr, parsed.fileName, forceCompat)) {
           const converted = await serveImageAsJpeg(
             storageKey,
-            async () => fs.readFileSync(filePath!),
+            async () => fs.readFileSync(localFile),
             req,
             res,
             { forceCompat, fileName: parsed.fileName }
@@ -582,26 +1282,34 @@ export class TelegramStorageAdapter implements StorageAdapter {
           if (converted) return true;
         }
       }
-      return this.streamLocalFileWithRange(filePath, parsed.fileName, req, res);
+      return this.streamLocalFileWithRange(localFile, parsed.fileName, req, res);
     }
 
-    const fetchUpstream = async (tgFilePath: string) => {
+    const fetchUpstream = async (slot: TelegramBotSlot, tgFilePath: string) => {
       const normalizedPath = tgFilePath.replace(/^\/+/, '');
-      const downloadUrl = `${this.botApiBase}/file/bot${this.botToken}/${normalizedPath}`;
+      const downloadUrl = `${this.botApiBase}/file/bot${slot.token}/${normalizedPath}`;
       const rawRange = req.headers.range?.trim();
       const safeRange = rawRange && /^bytes=\d*-\d*$/.test(rawRange) ? rawRange : undefined;
       return fetch(downloadUrl, safeRange ? { headers: { Range: safeRange } } : undefined);
     };
 
-    let fileRes = await fetchUpstream(filePath);
+    let fileRes = await fetchUpstream(resolved.slot, resolved.filePath);
     if (fileRes.status === 404) {
       // Cached file_path may have expired (>1h); refresh once and retry
-      filePath = await this.resolveBotFilePath(parsed.fileId, true);
-      if (!filePath) return false;
-      fileRes = await fetchUpstream(filePath);
+      resolved = await this.resolveBotFilePath(parsed.fileId, parsed.botIndex, true);
+      if (!resolved) {
+        if (parsed.msgId && this.hasMtproto()) {
+          return this.mtproto.streamToResponse(parsed.msgId, parsed.fileName, req, res);
+        }
+        return false;
+      }
+      fileRes = await fetchUpstream(resolved.slot, resolved.filePath);
     }
 
     if (!fileRes.ok && fileRes.status !== 206) {
+      if (parsed.msgId && this.hasMtproto()) {
+        return this.mtproto.streamToResponse(parsed.msgId, parsed.fileName, req, res);
+      }
       console.warn('⚠️ [Telegram Bot API] File download failed with status:', fileRes.status);
       return false;
     }
@@ -755,24 +1463,67 @@ export class TelegramStorageAdapter implements StorageAdapter {
       }
     } catch {}
 
-    // 2. MTProto lane
+    // 2. Multi-part split lane (parallel part download + fast buffer reassembly)
+    if (parsed.lane === 'split') {
+      const manifest = this.manifestStore.get(parsed.manifestId);
+      if (!manifest || manifest.parts.length === 0) return null;
+      const buffers: Buffer[] = new Array(manifest.parts.length);
+      let cursor = 0;
+      const concurrency = Math.min(Math.max(4, this.bots.length), manifest.parts.length);
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (true) {
+            const idx = cursor++;
+            if (idx >= manifest.parts.length) break;
+            const part = manifest.parts[idx];
+            const obj = await this.getObject(part.storageKey);
+            if (!obj) {
+              throw new Error(`Missing split Telegram part ${part.index + 1}`);
+            }
+            buffers[idx] = obj.data;
+          }
+        })
+      );
+      const joined = Buffer.concat(buffers, manifest.totalSize);
+      this.saveToLocalCache(storageKey, joined);
+      return {
+        data: joined,
+        contentType: resolveMimeType(manifest.contentType, parsed.fileName),
+      };
+    }
+
+    // 3. MTProto lane
     if (parsed.lane === 'mtproto') {
       const obj = await this.mtproto.downloadToBuffer(parsed.msgId, parsed.fileName);
       if (obj) this.saveToLocalCache(storageKey, obj.data);
       return obj;
     }
 
-    // 3. Bot API lane
-    const filePath = await this.resolveBotFilePath(parsed.fileId);
-    if (!filePath) return null;
+    // 4. Bot API lane
+    const resolved = await this.resolveBotFilePath(parsed.fileId, parsed.botIndex);
+    if (!resolved) {
+      if (parsed.msgId && this.hasMtproto()) {
+        const obj = await this.mtproto.downloadToBuffer(parsed.msgId, parsed.fileName);
+        if (obj) this.saveToLocalCache(storageKey, obj.data);
+        return obj;
+      }
+      return null;
+    }
 
-    if (this.isCustomBotApi && path.isAbsolute(filePath) && fs.existsSync(filePath)) {
-      const data = fs.readFileSync(filePath);
+    if (this.isCustomBotApi && path.isAbsolute(resolved.filePath) && fs.existsSync(resolved.filePath)) {
+      const data = fs.readFileSync(resolved.filePath);
       return { data, contentType: resolveMimeType(null, parsed.fileName) };
     }
 
-    const res = await fetch(`${this.botApiBase}/file/bot${this.botToken}/${filePath.replace(/^\/+/, '')}`);
-    if (!res.ok) return null;
+    const res = await fetch(`${this.botApiBase}/file/bot${resolved.slot.token}/${resolved.filePath.replace(/^\/+/, '')}`);
+    if (!res.ok) {
+      if (parsed.msgId && this.hasMtproto()) {
+        const obj = await this.mtproto.downloadToBuffer(parsed.msgId, parsed.fileName);
+        if (obj) this.saveToLocalCache(storageKey, obj.data);
+        return obj;
+      }
+      return null;
+    }
     const data = Buffer.from(await res.arrayBuffer());
     this.saveToLocalCache(storageKey, data);
     return {
@@ -784,6 +1535,79 @@ export class TelegramStorageAdapter implements StorageAdapter {
   async getObjectStream(
     storageKey: string
   ): Promise<{ stream: Readable; contentType: string; contentLength?: number; resolvedKey: string } | null> {
+    const parsed = parseTelegramKey(storageKey);
+    if (parsed?.lane === 'split') {
+      const manifest = this.manifestStore.get(parsed.manifestId);
+      if (!manifest || manifest.parts.length === 0) return null;
+
+      const pass = new PassThrough();
+      let closed = false;
+      pass.on('close', () => {
+        closed = true;
+      });
+      const writeChunk = async (buf: Buffer) => {
+        if (closed || buf.length === 0) return;
+        const ok = pass.write(buf);
+        if (!ok && !closed) {
+          await new Promise<void>((resolve) => {
+            const doneWait = () => {
+              pass.off('drain', doneWait);
+              pass.off('close', doneWait);
+              resolve();
+            };
+            pass.once('drain', doneWait);
+            pass.once('close', doneWait);
+          });
+        }
+      };
+
+      void (async () => {
+        try {
+          for (const part of manifest.parts) {
+            if (closed) break;
+            const partParsed = parseTelegramKey(part.storageKey);
+            if (!partParsed) continue;
+            if (partParsed.lane === 'bot') {
+              const ok = await this.streamBotPartSlice(
+                partParsed.fileId,
+                partParsed.botIndex,
+                0,
+                part.size - 1,
+                writeChunk,
+                () => closed,
+                partParsed.msgId
+              );
+              if (!ok && !closed) {
+                throw new Error(`Failed to fetch Bot API part ${part.index + 1}`);
+              }
+            } else if (partParsed.lane === 'mtproto') {
+              const ok = await this.mtproto.streamMessageSlice(
+                partParsed.msgId,
+                partParsed.fileName,
+                0,
+                part.size - 1,
+                writeChunk,
+                () => closed
+              );
+              if (!ok && !closed) {
+                throw new Error(`Failed to fetch MTProto part ${part.index + 1}`);
+              }
+            }
+          }
+          if (!closed) pass.end();
+        } catch (err) {
+          pass.destroy(err instanceof Error ? err : new Error(String(err)));
+        }
+      })();
+
+      return {
+        stream: pass,
+        contentType: resolveMimeType(manifest.contentType, parsed.fileName),
+        contentLength: manifest.totalSize,
+        resolvedKey: storageKey,
+      };
+    }
+
     const obj = await this.getObject(storageKey);
     if (!obj) return null;
     return {
@@ -821,38 +1645,59 @@ export class TelegramStorageAdapter implements StorageAdapter {
 
     if (this.hasBotApi()) {
       anyEnabled = true;
-      try {
-        const meRes = await fetch(`${this.botApiBase}/bot${this.botToken}/getMe`, { signal: AbortSignal.timeout(8000) });
-        const meJson: any = await meRes.json().catch(() => ({}));
-        if (!meRes.ok || !meJson?.ok) {
-          throw new Error(this.redactSecret(meJson?.description || `getMe failed (HTTP ${meRes.status})`));
-        }
+      const botChecks = await Promise.all(
+        this.bots.map(async (slot) => {
+          try {
+            const meRes = await fetch(`${this.botApiBase}/bot${slot.token}/getMe`, {
+              signal: AbortSignal.timeout(8000),
+            });
+            const meJson: any = await meRes.json().catch(() => ({}));
+            if (!meRes.ok || !meJson?.ok) {
+              throw new Error(this.redactSecret(meJson?.description || `getMe failed (HTTP ${meRes.status})`));
+            }
 
-        const chatRes = await fetch(
-          `${this.botApiBase}/bot${this.botToken}/getChat?chat_id=${encodeURIComponent(this.chatId)}`,
-          { signal: AbortSignal.timeout(8000) }
-        );
-        const chatJson: any = await chatRes.json().catch(() => ({}));
-        if (!chatRes.ok || !chatJson?.ok) {
-          throw new Error(this.redactSecret(chatJson?.description || `getChat failed (HTTP ${chatRes.status})`));
-        }
+            const chatRes = await fetch(
+              `${this.botApiBase}/bot${slot.token}/getChat?chat_id=${encodeURIComponent(this.chatId)}`,
+              { signal: AbortSignal.timeout(8000) }
+            );
+            const chatJson: any = await chatRes.json().catch(() => ({}));
+            if (!chatRes.ok || !chatJson?.ok) {
+              throw new Error(this.redactSecret(chatJson?.description || `getChat failed (HTTP ${chatRes.status})`));
+            }
 
-        lanes.botApi = {
-          enabled: true,
-          ok: true,
-          botUsername: meJson.result?.username ? `@${meJson.result.username}` : 'Connected Bot',
-          channelTitle: chatJson.result?.title || chatJson.result?.username || this.chatId,
-          customServer: this.isCustomBotApi,
-        };
-      } catch (err: any) {
-        allEnabledOk = false;
-        lanes.botApi = {
-          enabled: true,
-          ok: false,
-          customServer: this.isCustomBotApi,
-          error: this.redactSecret(err?.message || 'Bot API check failed'),
-        };
-      }
+            return {
+              ok: true as const,
+              index: slot.index,
+              username: meJson.result?.username ? `@${meJson.result.username}` : `Bot #${slot.index + 1}`,
+              channelTitle: String(chatJson.result?.title || chatJson.result?.username || this.chatId),
+            };
+          } catch (err: any) {
+            return {
+              ok: false as const,
+              index: slot.index,
+              error: `Bot #${slot.index + 1}: ${this.redactSecret(err?.message || 'Bot API check failed')}`,
+            };
+          }
+        })
+      );
+
+      const okBots = botChecks.filter((b): b is Extract<typeof b, { ok: true }> => b.ok);
+      const failedBots = botChecks.filter((b): b is Extract<typeof b, { ok: false }> => !b.ok);
+      const allBotsOk = failedBots.length === 0;
+      if (!allBotsOk) allEnabledOk = false;
+
+      lanes.botApi = {
+        enabled: true,
+        ok: allBotsOk,
+        botCount: this.bots.length,
+        botUsername:
+          okBots.length > 0
+            ? okBots.map((b) => b.username).join(', ')
+            : undefined,
+        channelTitle: okBots[0]?.channelTitle,
+        customServer: this.isCustomBotApi,
+        error: failedBots.length > 0 ? failedBots.map((b) => b.error).join('; ') : undefined,
+      };
     }
 
     if (this.hasMtproto()) {
@@ -867,7 +1712,11 @@ export class TelegramStorageAdapter implements StorageAdapter {
     if (anyEnabled) {
       if (ok) {
         const parts: string[] = [];
-        if (lanes.botApi?.ok) parts.push(`Bot API (${lanes.botApi.botUsername})`);
+        if (lanes.botApi?.ok) {
+          const countLabel =
+            (lanes.botApi.botCount || 1) > 1 ? `${lanes.botApi.botCount} Bots: ` : '';
+          parts.push(`Bot API (${countLabel}${lanes.botApi.botUsername})`);
+        }
         if (lanes.mtproto?.ok) parts.push(`MTProto (${lanes.mtproto.channelTitle || lanes.mtproto.mode})`);
         summary = `Connected to Telegram Cloud via ${parts.join(' + ')}.`;
       } else {

@@ -520,6 +520,15 @@ function initSchema(db: Db) {
       created_at TEXT NOT NULL,
       UNIQUE(user_id, match_key)
     );
+
+    CREATE TABLE IF NOT EXISTS telegram_split_manifests (
+      id TEXT PRIMARY KEY,
+      file_name TEXT NOT NULL,
+      content_type TEXT NOT NULL,
+      total_size INTEGER NOT NULL,
+      parts_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
   `);
 
   try {

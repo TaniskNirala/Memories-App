@@ -162,6 +162,7 @@ export const TABLES_IN_ORDER = [
   'reports',
   'audit_log',
   'ignored_duplicates',
+  'telegram_split_manifests',
   'sessions',
   'password_resets',
   'login_attempts',
@@ -185,6 +186,7 @@ const PRIMARY_KEYS: Record<string, string[]> = {
   reports: ['id'],
   audit_log: ['id'],
   ignored_duplicates: ['id'],
+  telegram_split_manifests: ['id'],
   sessions: ['token'],
   password_resets: ['token'],
   login_attempts: ['id'],
@@ -377,6 +379,14 @@ const SCHEMA_STATEMENTS: string[] = [
     match_key TEXT NOT NULL,
     created_at TEXT NOT NULL,
     UNIQUE (user_id, match_key)
+  )`,
+  `CREATE TABLE IF NOT EXISTS telegram_split_manifests (
+    id TEXT PRIMARY KEY,
+    file_name TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    total_size BIGINT NOT NULL,
+    parts_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
   )`,
 ];
 

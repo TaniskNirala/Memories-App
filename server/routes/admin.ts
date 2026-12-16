@@ -103,10 +103,10 @@ adminRouter.post('/db-config', async (_req: AuthenticatedRequest, res) => {
 adminRouter.get('/storage-status', (_req: AuthenticatedRequest, res) => {
   const capabilities = getStorageCapabilities();
   const tgCountRow = queryOne<{ count: number }>(
-    "SELECT COUNT(*) as count FROM post_files WHERE storage_key LIKE 'tg:%' OR storage_key LIKE 'tgmsg:%'"
+    "SELECT COUNT(*) as count FROM post_files WHERE storage_key LIKE 'tg:%' OR storage_key LIKE 'tgmsg:%' OR storage_key LIKE 'tgparts:%'"
   );
   const legacyCountRow = queryOne<{ count: number }>(
-    "SELECT COUNT(*) as count FROM post_files WHERE storage_key NOT LIKE 'tg:%' AND storage_key NOT LIKE 'tgmsg:%'"
+    "SELECT COUNT(*) as count FROM post_files WHERE storage_key NOT LIKE 'tg:%' AND storage_key NOT LIKE 'tgmsg:%' AND storage_key NOT LIKE 'tgparts:%'"
   );
   res.json({
     ...capabilities,

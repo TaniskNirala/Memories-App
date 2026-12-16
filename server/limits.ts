@@ -29,6 +29,7 @@ export function resolveMaxUploadLimit(params: {
   customBotApiUrl?: boolean;
   telegramPremium?: boolean;
   b2FallbackEnabled?: boolean;
+  splitEnabled?: boolean;
 }): { maxFileSizeBytes: number; maxFileSizeLabel: string } {
   const parsedEnvMb =
     params.envMaxMb !== undefined && params.envMaxMb !== ''
@@ -39,8 +40,8 @@ export function resolveMaxUploadLimit(params: {
   let hardCapBytes = Number.POSITIVE_INFINITY;
 
   if (params.backend === 'telegram') {
-    if (params.b2FallbackEnabled) {
-      // Telegram stays primary for everything within Telegram's limit, while oversized files overflow to B2/S3
+    if (params.splitEnabled || params.b2FallbackEnabled) {
+      // With Telegram file splitting active (or B2 fallback), accept full multi-GB uploads natively
       defaultBytes = DEFAULT_LOCAL_OR_S3_MAX_FILE_BYTES;
       hardCapBytes = Number.POSITIVE_INFINITY;
     } else if (params.mtprotoEnabled || params.customBotApiUrl) {

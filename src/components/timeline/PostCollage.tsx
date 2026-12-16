@@ -52,9 +52,9 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
       return;
     }
 
-    // Stage 2: for local disk keys only (never tg:/tgmsg: keys), try /uploads with ?compat=1
+    // Stage 2: for local disk keys only (never tg:/tgmsg:/tgparts: keys), try /uploads with ?compat=1
     const fallbackKey = fullStorageKey || thumbKey;
-    if ((stage === '0' || stage === '1' || stage === '2') && fallbackKey && !fallbackKey.startsWith('tg:') && !fallbackKey.startsWith('tgmsg:')) {
+    if ((stage === '0' || stage === '1' || stage === '2') && fallbackKey && !fallbackKey.startsWith('tg:') && !fallbackKey.startsWith('tgmsg:') && !fallbackKey.startsWith('tgparts:')) {
       target.dataset.fallbackStage = '3';
       const clean = fallbackKey.replace(/^[/\\]+/, '').replace(/^uploads[/\\]+/, '');
       target.src = withCompatParam(`/uploads/${clean}`);

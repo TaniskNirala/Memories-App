@@ -19,10 +19,12 @@ export interface StorageCapabilitiesResponse {
   maxFileSizeBytes: number;
   maxFileSizeLabel: string;
   botApiEnabled: boolean;
+  botCount?: number;
   mtprotoEnabled: boolean;
   mtprotoMode: 'embedded' | 'external' | 'none';
   customBotApiUrl: boolean;
   b2FallbackEnabled: boolean;
+  splitUploadsEnabled?: boolean;
   archiveOnDelete: boolean;
   mtprotoConnected?: boolean;
   channelTitle?: string | null;

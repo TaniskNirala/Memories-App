@@ -627,7 +627,7 @@ export const CollectionDetailModal: React.FC<CollectionDetailModalProps> = ({
                           target.src = withCompatParam(`/api/storage/view?key=${encodeURIComponent(fullKey)}`);
                           return;
                         }
-                        if ((stage === '0' || stage === '1' || stage === '2') && key && !key.startsWith('tg:') && !key.startsWith('tgmsg:')) {
+                        if ((stage === '0' || stage === '1' || stage === '2') && key && !key.startsWith('tg:') && !key.startsWith('tgmsg:') && !key.startsWith('tgparts:')) {
                           target.dataset.fallbackStage = '3';
                           const clean = key.replace(/^[/\\]+/, '').replace(/^uploads[/\\]+/, '');
                           target.src = withCompatParam(`/uploads/${clean}`);

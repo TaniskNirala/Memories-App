@@ -419,7 +419,7 @@ groupsRouter.post('/:id/image/:kind', loadEditableCircle, handleCircleImageUploa
       });
       if (typeof returned === 'string' && returned.length > 0) finalKey = returned;
     }
-    if (finalKey !== storageKey && (finalKey.startsWith('tg:') || finalKey.startsWith('tgmsg:'))) {
+    if (finalKey !== storageKey && (finalKey.startsWith('tg:') || finalKey.startsWith('tgmsg:') || finalKey.startsWith('tgparts:'))) {
       fs.unlink(file.path, () => {});
     }
   } catch (err) {

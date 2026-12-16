@@ -9,6 +9,7 @@ let adapterInstance: StorageAdapter | null = null;
 
 function readTelegramEnv() {
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const botTokensRaw = (process.env.TELEGRAM_BOT_TOKENS || '').trim();
   const chatId = (
     process.env.TELEGRAM_CHAT_ID ||
     process.env.TELEGRAM_CHANNEL_ID ||
@@ -28,6 +29,7 @@ function readTelegramEnv() {
 
   return {
     botToken,
+    botTokensRaw,
     chatId,
     apiId: apiIdRaw ? parseInt(apiIdRaw, 10) : undefined,
     apiHash,
@@ -40,7 +42,7 @@ function readTelegramEnv() {
 function hasTelegramCredentials(): boolean {
   const env = readTelegramEnv();
   const hasChat = Boolean(env.chatId);
-  const hasBot = Boolean(env.botToken && hasChat);
+  const hasBot = Boolean((env.botToken || env.botTokensRaw) && hasChat);
   const hasEmbeddedMtproto = Boolean(env.apiId && env.apiHash && env.session && hasChat);
   const hasExternalMtproto = Boolean(env.mtprotoServerUrl);
   return hasBot || hasEmbeddedMtproto || hasExternalMtproto;
@@ -148,6 +150,7 @@ export function getStorageAdapter(): StorageAdapter {
     const tgEnv = readTelegramEnv();
     const telegramAdapter = new TelegramStorageAdapter({
       botToken: tgEnv.botToken,
+      botTokensRaw: tgEnv.botTokensRaw,
       chatId: tgEnv.chatId,
       botApiBaseUrl: tgEnv.botApiBaseUrl,
       apiId: tgEnv.apiId,

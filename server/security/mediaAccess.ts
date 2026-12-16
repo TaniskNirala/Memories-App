@@ -81,10 +81,18 @@ export function canAccessStorageKey(viewer: Viewer, rawKey: string): boolean {
     [...candidates, ...candidates, ...candidates]
   );
 
-  // Telegram message keys: tgmsg:<id>/<name> (the name part can differ between URLs and stored keys)
+  // Telegram message keys: tgmsg:<id>/<name> and split keys: tgparts:<manifestId>/<name>
   const tg = /^tgmsg:(\d+)(?:\/|$)/.exec(key);
   if (rows.length === 0 && tg) {
     const prefix = `tgmsg:${tg[1]}/%`;
+    rows = queryAll<{ post_id: string }>(
+      'SELECT DISTINCT post_id FROM post_files WHERE storage_key LIKE ? OR thumb_key LIKE ? OR live_video_key LIKE ?',
+      [prefix, prefix, prefix]
+    );
+  }
+  const tgSplit = /^tgparts:([A-Za-z0-9_-]{6,64})(?:\/|$)/.exec(key);
+  if (rows.length === 0 && tgSplit) {
+    const prefix = `tgparts:${tgSplit[1]}/%`;
     rows = queryAll<{ post_id: string }>(
       'SELECT DISTINCT post_id FROM post_files WHERE storage_key LIKE ? OR thumb_key LIKE ? OR live_video_key LIKE ?',
       [prefix, prefix, prefix]

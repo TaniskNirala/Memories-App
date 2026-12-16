@@ -435,7 +435,7 @@ authRouter.post('/avatar', handleAvatarUpload, async (req: AuthenticatedRequest,
       });
       if (typeof returned === 'string' && returned.length > 0) finalKey = returned;
     }
-    if (finalKey !== storageKey && (finalKey.startsWith('tg:') || finalKey.startsWith('tgmsg:'))) {
+    if (finalKey !== storageKey && (finalKey.startsWith('tg:') || finalKey.startsWith('tgmsg:') || finalKey.startsWith('tgparts:'))) {
       fs.unlink(file.path, () => {});
     }
   } catch (err) {

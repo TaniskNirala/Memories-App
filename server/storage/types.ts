@@ -29,10 +29,12 @@ export interface StorageCapabilities {
   maxFileSizeBytes: number;
   maxFileSizeLabel: string;
   botApiEnabled: boolean;
+  botCount?: number;
   mtprotoEnabled: boolean;
   mtprotoMode: 'embedded' | 'external' | 'none';
   customBotApiUrl: boolean;
   b2FallbackEnabled: boolean;
+  splitUploadsEnabled?: boolean;
   archiveOnDelete: boolean;
   mtprotoConnected?: boolean;
   channelTitle?: string | null;
@@ -45,6 +47,7 @@ export interface StorageConnectionTestResult {
     botApi?: {
       enabled: boolean;
       ok: boolean;
+      botCount?: number;
       botUsername?: string;
       channelTitle?: string;
       customServer?: boolean;

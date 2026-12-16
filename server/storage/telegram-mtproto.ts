@@ -309,7 +309,8 @@ export class TelegramMtprotoClient {
     filePath: string,
     originalName: string,
     fileSize: number,
-    onProgress?: (pct: number) => void
+    onProgress?: (pct: number) => void,
+    options?: { workers?: number }
   ): Promise<{ msgId: number; storageKey: string }> {
     const safeName = sanitizeFileName(originalName);
 
@@ -321,6 +322,7 @@ export class TelegramMtprotoClient {
       throw new Error('Telegram MTProto lane is not configured');
     }
 
+    const workers = Math.max(1, Math.min(8, Math.floor(options?.workers || 8)));
     const maxAttempts = 2;
     let lastErr: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -330,7 +332,7 @@ export class TelegramMtprotoClient {
 
         const tgFile = await this.client.uploadFile({
           file: customFile,
-          workers: 8,
+          workers,
           onProgress: (pct: number) => {
             if (onProgress) {
               onProgress(Math.min(99, Math.max(0, Math.round(pct * 100))));
@@ -609,6 +611,117 @@ export class TelegramMtprotoClient {
     }
 
     if (!closed) res.end();
+    return true;
+  }
+
+  /**
+   * Streams an exact byte slice [start, end] from any MTProto message (`embedded` or `external`)
+   * into an async chunk callback. Used for fast zero-concatenation streaming of split Telegram files.
+   */
+  public async streamMessageSlice(
+    msgId: number,
+    fileName: string,
+    start: number,
+    end: number,
+    onChunk: (buf: Buffer) => Promise<void>,
+    isClosed: () => boolean
+  ): Promise<boolean> {
+    if (end < start) return true;
+
+    if (this.mode === 'external' && this.externalServerUrl) {
+      const targetUrl = `${this.externalServerUrl}/file/${msgId}?name=${encodeURIComponent(sanitizeFileName(fileName))}`;
+      const upstream = await fetch(targetUrl, {
+        headers: { Range: `bytes=${start}-${end}` },
+      });
+      if (!upstream.ok && upstream.status !== 206) {
+        return false;
+      }
+      if (!upstream.body) return false;
+
+      const reader = upstream.body.getReader();
+      const expectedLength = end - start + 1;
+      let toSkip = upstream.status === 200 ? start : 0;
+      let sent = 0;
+
+      try {
+        while (!isClosed() && sent < expectedLength) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          let buf = Buffer.from(value);
+          if (toSkip > 0) {
+            const drop = Math.min(toSkip, buf.length);
+            toSkip -= drop;
+            buf = buf.subarray(drop);
+          }
+          if (buf.length === 0) continue;
+          const remaining = expectedLength - sent;
+          if (buf.length > remaining) buf = buf.subarray(0, remaining);
+          await onChunk(buf);
+          sent += buf.length;
+        }
+      } finally {
+        if (isClosed() || sent >= expectedLength) {
+          reader.cancel().catch(() => {});
+        }
+      }
+      return sent > 0 || expectedLength === 0;
+    }
+
+    if (this.mode !== 'embedded' || !this.client) {
+      return false;
+    }
+
+    const downloadSlice = async (doc: any) => {
+      const length = end - start + 1;
+      const alignedStart = Math.floor(start / CHUNK_SIZE) * CHUNK_SIZE;
+      const skipBytes = start - alignedStart;
+      const chunks = Math.ceil((skipBytes + length) / CHUNK_SIZE);
+
+      const fileLocation = new Api.InputDocumentFileLocation({
+        id: doc.id,
+        accessHash: doc.accessHash,
+        fileReference: doc.fileReference,
+        thumbSize: '',
+      });
+
+      let sent = 0;
+      let skipped = 0;
+
+      for await (const chunk of this.client!.iterDownload({
+        file: fileLocation,
+        requestSize: CHUNK_SIZE,
+        offset: bigInt(alignedStart),
+        limit: chunks,
+        dcId: doc.dcId,
+      })) {
+        if (isClosed() || sent >= length) break;
+        let buf = Buffer.from(chunk as any);
+        if (skipped < skipBytes) {
+          const toSkip = Math.min(skipBytes - skipped, buf.length);
+          skipped += toSkip;
+          buf = buf.subarray(toSkip);
+        }
+        if (buf.length === 0) continue;
+        const toSend = Math.min(buf.length, length - sent);
+        await onChunk(buf.subarray(0, toSend));
+        sent += toSend;
+      }
+    };
+
+    const doc = await this.loadDoc(msgId);
+    if (!doc) return false;
+    try {
+      await downloadSlice(doc);
+    } catch (err: any) {
+      if (String(err).includes('FILE_REFERENCE') && !isClosed()) {
+        this.docCache.delete(msgId);
+        const refreshed = await this.loadDoc(msgId, true);
+        if (!refreshed) throw err;
+        await downloadSlice(refreshed);
+      } else {
+        throw err;
+      }
+    }
     return true;
   }
 

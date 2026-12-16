@@ -37,7 +37,7 @@ export async function scanTelegramDeletions(): Promise<DeletionScanResult> {
     if (!storage.checkTelegramExistence) return { ...result, skipped: true };
 
     const rows = queryAll<{ id: string; storage_key: string; tg_deleted_at: string | null }>(
-      "SELECT id, storage_key, tg_deleted_at FROM post_files WHERE storage_key LIKE 'tg:%' OR storage_key LIKE 'tgmsg:%'"
+      "SELECT id, storage_key, tg_deleted_at FROM post_files WHERE storage_key LIKE 'tg:%' OR storage_key LIKE 'tgmsg:%' OR storage_key LIKE 'tgparts:%'"
     );
     if (rows.length === 0) return result;
 
@@ -46,7 +46,7 @@ export async function scanTelegramDeletions(): Promise<DeletionScanResult> {
     for (const r of rows) {
       const parsed = parseTelegramKey(r.storage_key);
       if (!parsed) continue;
-      if (parsed.lane === 'mtproto') mtprotoRows.push(r);
+      if (parsed.lane === 'mtproto' || parsed.lane === 'split') mtprotoRows.push(r);
       else if (parsed.msgId) botRows.push(r);
     }
 

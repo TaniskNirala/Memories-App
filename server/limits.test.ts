@@ -57,4 +57,12 @@ test('resolveMaxUploadLimit enforces Telegram protocol ceilings and B2 overflow 
   });
   assert.equal(hybridOverflow.maxFileSizeBytes, 5 * GB);
   assert.equal(hybridOverflow.maxFileSizeLabel, '5 GB');
+
+  const botWithSplit = resolveMaxUploadLimit({
+    backend: 'telegram',
+    mtprotoEnabled: false,
+    splitEnabled: true,
+  });
+  assert.equal(botWithSplit.maxFileSizeBytes, 5 * GB);
+  assert.equal(botWithSplit.maxFileSizeLabel, '5 GB');
 });

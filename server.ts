@@ -459,6 +459,46 @@ export async function createApp(options: CreateAppOptions = {}) {
   app.get('/api/storage/file/:msgId/:fileName', requireMediaAccess({ msgId: (req) => req.params.msgId }), handleDirectTelegramFile);
   app.get('/api/storage/file/:msgId', requireMediaAccess({ msgId: (req) => req.params.msgId }), handleDirectTelegramFile);
 
+  // Direct split Telegram streaming endpoint (clean filename URL for HTML5 <video> seeking & instant virtual rejoin)
+  const handleSplitTelegramFile = async (req: express.Request, res: express.Response) => {
+    try {
+      const manifestId = String(req.params.manifestId || '').trim();
+      if (!/^[A-Za-z0-9_-]{6,64}$/.test(manifestId)) {
+        return res.status(400).json({ error: 'Invalid Telegram split manifest ID' });
+      }
+      const rawName = String(req.params.fileName || req.query.name || 'media.bin');
+      const storageKey = `tgparts:${manifestId}/${rawName}`;
+
+      setUntrustedContentHeaders(res);
+
+      if (await maybeServeConverted(storageKey, req, res)) return;
+
+      const storage = getStorageAdapter();
+      if (storage.streamToResponse) {
+        const handled = await storage.streamToResponse(storageKey, req, res);
+        if (handled) return;
+      }
+      if (!res.headersSent) {
+        res.status(404).json({ error: 'Split Telegram media not found' });
+      }
+    } catch (err) {
+      logger.error('Split Telegram media stream error:', errMessage(err) || err);
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Failed to stream split media' });
+      }
+    }
+  };
+  app.get(
+    '/api/storage/split/:manifestId/:fileName',
+    requireMediaAccess({ key: (req) => `tgparts:${req.params.manifestId}/${req.params.fileName}` }),
+    handleSplitTelegramFile
+  );
+  app.get(
+    '/api/storage/split/:manifestId',
+    requireMediaAccess({ key: (req) => `tgparts:${req.params.manifestId}/file.bin` }),
+    handleSplitTelegramFile
+  );
+
   // Universal media view endpoint (streams from Telegram, local disk, or cloud S3/Backblaze B2)
   app.get('/api/storage/view', requireMediaAccess({ key: (req) => (typeof req.query.key === 'string' ? req.query.key : undefined) }), async (req, res) => {
     try {

@@ -32,6 +32,7 @@ test('chunk sizing, concurrency, adaptive polling, fingerprint, and progress for
   assert.equal(chooseChunkSize(5 * 1024 * 1024), 8 * 1024 * 1024);
   assert.equal(chooseChunkSize(32 * 1024 * 1024), 4 * 1024 * 1024);
   assert.equal(chooseChunkSize(120 * 1024 * 1024), 6 * 1024 * 1024);
+  assert.equal(chooseChunkSize(1024 * 1024 * 1024), 8 * 1024 * 1024);
   assert.equal(chooseChunkConcurrency(1, 1 * 1024 * 1024), 1);
   assert.equal(chooseChunkConcurrency(3, 12 * 1024 * 1024), 3);
   assert.equal(chooseChunkConcurrency(20, 80 * 1024 * 1024), 4);

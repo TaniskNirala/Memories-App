@@ -18,8 +18,8 @@ import { MB } from './limits.ts';
 export const MIN_CHUNK_SIZE = 256 * 1024; // 256 KB
 export const DEFAULT_CHUNK_SIZE = 4 * MB; // 4 MB
 export const MAX_CHUNK_SIZE = 10 * MB; // 10 MB hard ceiling per chunk PUT
-export const MAX_CHUNKS_PER_SESSION = 2048; // supports up to ~8 GB with 4 MB chunks
-export const MAX_ACTIVE_SESSIONS_PER_USER = 24;
+export const MAX_CHUNKS_PER_SESSION = 4096; // supports up to ~16–32 GB depending on chunk size
+export const MAX_ACTIVE_SESSIONS_PER_USER = 64;
 export const SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours for incomplete sessions
 export const COMPLETED_SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours for completed status lookups
 

@@ -3,6 +3,7 @@ import { LocalDiskStorageAdapter } from './local.ts';
 import { S3StorageAdapter, S3Config } from './s3.ts';
 import { TelegramStorageAdapter } from './telegram.ts';
 import { HybridTelegramB2Adapter } from './hybrid.ts';
+import { resolveMaxUploadLimit } from '../limits.ts';
 
 let adapterInstance: StorageAdapter | null = null;
 
@@ -97,11 +98,15 @@ export function getStorageCapabilities(): StorageCapabilities {
     (backend !== 'local' && Boolean(process.env.S3_BUCKET || process.env.B2_BUCKET || process.env.B2_BUCKET_NAME));
 
   if (isS3) {
+    const limit = resolveMaxUploadLimit({
+      backend: 's3',
+      envMaxMb: process.env.MAX_UPLOAD_FILE_SIZE_MB,
+    });
     return {
       backend: 's3',
       mode: 'Backblaze B2 / S3 Cloud',
-      maxFileSizeBytes: 500 * 1024 * 1024,
-      maxFileSizeLabel: '500 MB',
+      maxFileSizeBytes: limit.maxFileSizeBytes,
+      maxFileSizeLabel: limit.maxFileSizeLabel,
       botApiEnabled: false,
       mtprotoEnabled: false,
       mtprotoMode: 'none',
@@ -111,11 +116,15 @@ export function getStorageCapabilities(): StorageCapabilities {
     };
   }
 
+  const localLimit = resolveMaxUploadLimit({
+    backend: 'local',
+    envMaxMb: process.env.MAX_UPLOAD_FILE_SIZE_MB,
+  });
   return {
     backend: 'local',
     mode: 'Local Disk Storage',
-    maxFileSizeBytes: 500 * 1024 * 1024,
-    maxFileSizeLabel: '500 MB',
+    maxFileSizeBytes: localLimit.maxFileSizeBytes,
+    maxFileSizeLabel: localLimit.maxFileSizeLabel,
     botApiEnabled: false,
     mtprotoEnabled: false,
     mtprotoMode: 'none',

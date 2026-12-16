@@ -62,7 +62,7 @@ const diskStorage = multer.diskStorage({
 
 const upload = multer({
   storage: diskStorage,
-  limits: { fileSize: 2 * GB, files: 2 }, // 2 GB limit for MTProto Telegram video support
+  limits: { fileSize: 10 * GB, files: 2 }, // actual active per-file cap enforced via storage capabilities
   // Only photos, videos and audio. HTML, SVG, scripts and other active content are refused.
   fileFilter: (_req, file, cb) => {
     const rawMime = normalizeMimeType(file.mimetype);
@@ -83,9 +83,9 @@ const upload = multer({
   },
 });
 
-// Optional per-user storage quota (MB). 0 disables it. Default 50 GB.
+// Optional per-user storage quota (MB). 0 disables it. Default 200 GB.
 const USER_QUOTA_BYTES = (() => {
-  const mb = Number(process.env.USER_STORAGE_QUOTA_MB ?? 51200);
+  const mb = Number(process.env.USER_STORAGE_QUOTA_MB ?? 204800);
   return Number.isFinite(mb) && mb > 0 ? mb * MB : 0;
 })();
 
@@ -174,7 +174,7 @@ async function finalizeUploadedMediaFile(params: {
   if (isCloud && storage.putObject) {
     try {
       const isLargeFile = mainFile.size > 15 * MB;
-      const fileBuf = isLargeFile && caps.backend === 'telegram' ? Buffer.alloc(0) : fs.readFileSync(mainFile.path);
+      const fileBuf = isLargeFile ? Buffer.alloc(0) : fs.readFileSync(mainFile.path);
 
       const mainUploadPromise = storage
         .putObject(mainStorageKey, fileBuf, mainFile.mimetype, {
@@ -293,7 +293,7 @@ function sanitizeLiveVideoKey(raw: unknown, userId: string, isAdmin: boolean): s
 
 const previewUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * MB, files: 1 },
+  limits: { fileSize: 100 * MB, files: 1 },
   fileFilter: (_req, file, cb) => {
     const ext = path.extname(file.originalname || '');
     const extOk = !ext || isAllowedMediaName(file.originalname);

@@ -7,8 +7,9 @@ import {
   ListObjectsV2Command,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import fs from 'fs';
 import { Readable } from 'stream';
-import { StorageAdapter, SignedUploadUrlResult } from './types.ts';
+import { StorageAdapter, SignedUploadUrlResult, PutObjectOptions } from './types.ts';
 import { isPreviewEnvironment } from '../config.ts';
 import { isNonWebAudioName, isNonWebImageName, isNonWebVideoName } from '../media/heic.ts';
 
@@ -246,18 +247,32 @@ export class S3StorageAdapter implements StorageAdapter {
     return `/api/storage/view?key=${encodeURIComponent(storageKey)}`;
   }
 
-  async putObject(storageKey: string, data: Buffer, contentType: string): Promise<void> {
+  async putObject(
+    storageKey: string,
+    data: Buffer,
+    contentType: string,
+    options?: PutObjectOptions
+  ): Promise<void> {
     const key = this.cleanKey(storageKey);
+    let readStream: fs.ReadStream | null = null;
     try {
+      const useDiskStream = Boolean(options?.filePath && fs.existsSync(options.filePath));
+      const contentLength = useDiskStream
+        ? (options?.fileSize ?? fs.statSync(options!.filePath!).size)
+        : data.length;
+      if (useDiskStream) {
+        readStream = fs.createReadStream(options!.filePath!);
+      }
       const command = new PutObjectCommand({
         Bucket: this.config.bucket,
         Key: key,
-        Body: data,
+        Body: readStream || data,
+        ContentLength: contentLength,
         ContentType: contentType,
       });
 
       await this.client.send(command);
-      console.log(`✅ Successfully synced ${key} to S3/Backblaze B2 (${data.length} bytes)`);
+      console.log(`✅ Successfully synced ${key} to S3/Backblaze B2 (${contentLength} bytes)`);
 
       // Add to local catalog immediately
       this.allBucketKeys.add(key);
@@ -269,6 +284,11 @@ export class S3StorageAdapter implements StorageAdapter {
       }
     } catch (err: any) {
       console.error(`⚠️ S3/Backblaze putObject warning for ${key}:`, err.message || err);
+      if (options?.throwOnError) {
+        throw err;
+      }
+    } finally {
+      readStream?.destroy();
     }
   }
 

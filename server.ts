@@ -11,7 +11,7 @@ import { flushNeonWrites, closeNeon, getWriteStats } from './server/neon.ts';
 import { seedDatabase } from './server/seed.ts';
 import { authMiddleware } from './server/middleware/auth.ts';
 import { LocalDiskStorageAdapter } from './server/storage/local.ts';
-import { getStorageAdapter, isTelegramKey } from './server/storage/index.ts';
+import { getStorageAdapter, getStorageCapabilities, isTelegramKey } from './server/storage/index.ts';
 import { repairPostFileKeys } from './server/storage/sync.ts';
 import { startTelegramDeletionWatcher, stopTelegramDeletionWatcher } from './server/storage/tg-deletion-sync.ts';
 import {
@@ -199,8 +199,8 @@ export async function createApp(options: CreateAppOptions = {}) {
       return res.status(401).json({ error: 'Authentication required' });
     };
 
-  // Browser direct upload endpoint (verifies HMAC signature)
-  app.put('/api/storage/upload', express.raw({ type: '*/*', limit: '500mb' }), async (req, res) => {
+  // Browser direct upload endpoint (verifies HMAC signature and streams to disk)
+  app.put('/api/storage/upload', async (req, res) => {
     try {
       const { key, token, expires } = req.query as { key?: string; token?: string; expires?: string };
       if (!key || !token || !expires) {
@@ -216,25 +216,64 @@ export async function createApp(options: CreateAppOptions = {}) {
         return res.status(415).json({ error: 'File type not allowed' });
       }
 
-      const targetPath = localStorageAdapter.getFilePathForWrite(key);
-
-      // Handle buffer, string, or stream piping into target file
-      if (Buffer.isBuffer(req.body) && req.body.length > 0) {
-        fs.writeFileSync(targetPath, req.body);
-      } else if (typeof req.body === 'string' && req.body.length > 0) {
-        fs.writeFileSync(targetPath, Buffer.from(req.body));
-      } else {
-        await new Promise<void>((resolve, reject) => {
-          const writeStream = fs.createWriteStream(targetPath);
-          req.pipe(writeStream);
-          writeStream.on('finish', resolve);
-          writeStream.on('error', reject);
-          req.on('error', reject);
+      const caps = getStorageCapabilities();
+      const contentLenHeader = Number(req.headers['content-length'] || 0);
+      if (Number.isFinite(contentLenHeader) && contentLenHeader > caps.maxFileSizeBytes) {
+        return res.status(413).json({
+          error: `File exceeds the active ${caps.maxFileSizeLabel} limit (${caps.mode}).`,
         });
       }
 
+      const targetPath = localStorageAdapter.getFilePathForWrite(key);
+      const tmpPath = `${targetPath}.${Date.now()}.tmp`;
+
+      await new Promise<void>((resolve, reject) => {
+        const writeStream = fs.createWriteStream(tmpPath);
+        let received = 0;
+        let settled = false;
+
+        const fail = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          writeStream.destroy();
+          fs.rm(tmpPath, { force: true }, () => {});
+          reject(err);
+        };
+
+        req.on('data', (chunk: Buffer) => {
+          received += chunk.length;
+          if (received > caps.maxFileSizeBytes) {
+            const limitErr = Object.assign(
+              new Error(`File exceeds the active ${caps.maxFileSizeLabel} limit (${caps.mode}).`),
+              { statusCode: 413 }
+            );
+            req.unpipe(writeStream);
+            fail(limitErr);
+          }
+        });
+
+        req.pipe(writeStream);
+        writeStream.on('finish', () => {
+          if (settled) return;
+          settled = true;
+          try {
+            fs.renameSync(tmpPath, targetPath);
+            resolve();
+          } catch (e) {
+            fs.rm(tmpPath, { force: true }, () => {});
+            reject(e);
+          }
+        });
+        writeStream.on('error', fail);
+        req.on('error', fail);
+        req.on('aborted', () => fail(new Error('Upload aborted')));
+      });
+
       res.json({ success: true, key });
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.statusCode === 413) {
+        return res.status(413).json({ error: err.message });
+      }
       logger.error('Storage upload error:', err);
       res.status(500).json({ error: 'Upload write failed' });
     }

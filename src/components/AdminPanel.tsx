@@ -1435,7 +1435,7 @@ const AdminPanelInner: React.FC = () => {
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[var(--text-muted)] font-medium">Backblaze B2 Fallback</span>
                   <span className={`font-semibold ${storageStatus.b2FallbackEnabled ? 'text-[var(--tone-emerald-fg)]' : 'text-[var(--text-muted)]'}`}>
-                    {storageStatus.b2FallbackEnabled ? 'Active (Legacy Reads)' : 'Inactive'}
+                    {storageStatus.b2FallbackEnabled ? 'Active (Reads + Overflow)' : 'Inactive'}
                   </span>
                 </div>
 

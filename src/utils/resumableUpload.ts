@@ -114,7 +114,8 @@ export function getFileFingerprint(file: { name: string; size: number; lastModif
 export function chooseChunkSize(fileSize: number): number {
   if (fileSize <= 8 * MB) return 8 * MB;
   if (fileSize <= 64 * MB) return 4 * MB;
-  return 6 * MB;
+  if (fileSize < 512 * MB) return 6 * MB;
+  return 8 * MB;
 }
 
 export function chooseChunkConcurrency(totalChunks: number, fileSize: number): number {

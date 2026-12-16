@@ -9,12 +9,14 @@ import {
 } from './types.ts';
 import { TelegramStorageAdapter, isTelegramKey } from './telegram.ts';
 import { S3StorageAdapter } from './s3.ts';
+import { resolveMaxUploadLimit } from '../limits.ts';
 
 /**
  * Hybrid Storage Router:
- * - All new writes go to Telegram (Bot API <= 15 MB + MTProto > 15 MB up to 2 GB).
+ * - Telegram stays primary for all new uploads within Telegram's limit (Bot API <= 15 MB + MTProto > 15 MB up to 2–4 GB).
+ * - If Backblaze B2 / S3 is also configured, files exceeding Telegram's single-file ceiling overflow automatically up to 5 GB.
  * - Reads for `tg:` and `tgmsg:` route to Telegram.
- * - Reads for legacy keys (`posts/...`) transparently fall back to Backblaze B2 / S3 if configured.
+ * - Reads for legacy or overflow keys (`posts/...`) transparently route to Backblaze B2 / S3 if configured.
  * - Deletes for Telegram keys preserve the Telegram channel message as a permanent backup archive.
  */
 export class HybridTelegramB2Adapter implements StorageAdapter {
@@ -28,9 +30,28 @@ export class HybridTelegramB2Adapter implements StorageAdapter {
 
   getCapabilities(): StorageCapabilities {
     const base = this.telegram.getCapabilities();
+    if (!this.b2Fallback) {
+      return {
+        ...base,
+        b2FallbackEnabled: false,
+      };
+    }
+
+    const overflowLimit = resolveMaxUploadLimit({
+      backend: 'telegram',
+      envMaxMb: process.env.MAX_UPLOAD_FILE_SIZE_MB,
+      mtprotoEnabled: base.mtprotoEnabled,
+      customBotApiUrl: base.customBotApiUrl,
+      telegramPremium: process.env.TELEGRAM_PREMIUM === 'true',
+      b2FallbackEnabled: true,
+    });
+    const maxFileSizeBytes = Math.max(base.maxFileSizeBytes, overflowLimit.maxFileSizeBytes);
+
     return {
       ...base,
-      b2FallbackEnabled: Boolean(this.b2Fallback),
+      maxFileSizeBytes,
+      maxFileSizeLabel: maxFileSizeBytes === overflowLimit.maxFileSizeBytes ? overflowLimit.maxFileSizeLabel : base.maxFileSizeLabel,
+      b2FallbackEnabled: true,
     };
   }
 
@@ -58,6 +79,15 @@ export class HybridTelegramB2Adapter implements StorageAdapter {
     contentType: string,
     options?: PutObjectOptions
   ): Promise<string> {
+    const fileSize = options?.fileSize ?? data.length;
+    const tgCaps = this.telegram.getCapabilities();
+    if (this.b2Fallback && fileSize > tgCaps.maxFileSizeBytes) {
+      await this.b2Fallback.putObject(storageKey, data, contentType, {
+        ...options,
+        throwOnError: true,
+      });
+      return storageKey;
+    }
     return this.telegram.putObject(storageKey, data, contentType, options);
   }
 

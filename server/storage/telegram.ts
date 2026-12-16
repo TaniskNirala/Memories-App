@@ -18,11 +18,11 @@ import {
   parseTelegramServerUrl,
 } from './telegram-mtproto.ts';
 import { needsImageConversion, readFileHeader, serveImageAsJpeg } from '../media/heic.ts';
+import { resolveMaxUploadLimit } from '../limits.ts';
 
 const OFFICIAL_BOT_API_BASE = 'https://api.telegram.org';
 const BOT_API_LANE_THRESHOLD = 15 * 1024 * 1024; // 15 MB (NotaForge dual-lane split, safely below 20 MB getFile limit)
 const OFFICIAL_BOT_API_MAX = 20 * 1024 * 1024; // 20 MB official Telegram getFile ceiling
-const MTPROTO_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 const FILE_PATH_CACHE_TTL_MS = 45 * 60 * 1000; // 45 mins (Telegram file_path stays valid ~1 hour)
 const LOCAL_CACHE_MAX_SIZE = 15 * 1024 * 1024; // Cache images/files <= 15 MB on local disk
 
@@ -175,8 +175,13 @@ export class TelegramStorageAdapter implements StorageAdapter {
     else if (mtprotoEnabled) mode = mtprotoMode === 'external' ? 'Telegram MTProto (External Server)' : 'Telegram MTProto (Embedded)';
     else if (botApiEnabled) mode = this.isCustomBotApi ? 'Telegram Bot API (Custom Server)' : 'Telegram Bot API';
 
-    const maxFileSizeBytes = mtprotoEnabled || this.isCustomBotApi ? MTPROTO_MAX_BYTES : OFFICIAL_BOT_API_MAX;
-    const maxFileSizeLabel = maxFileSizeBytes >= 1024 * 1024 * 1024 ? '2 GB' : '20 MB';
+    const { maxFileSizeBytes, maxFileSizeLabel } = resolveMaxUploadLimit({
+      backend: 'telegram',
+      envMaxMb: process.env.MAX_UPLOAD_FILE_SIZE_MB,
+      mtprotoEnabled,
+      customBotApiUrl: this.isCustomBotApi,
+      telegramPremium: process.env.TELEGRAM_PREMIUM === 'true',
+    });
 
     return {
       backend: 'telegram',

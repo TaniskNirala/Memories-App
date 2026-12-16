@@ -19,6 +19,8 @@ export interface PutObjectOptions {
   fileSize?: number;
   /** Optional progress callback (0-100) for server-to-cloud transfer */
   onProgress?: (pct: number) => void;
+  /** Re-throw upstream upload failures instead of logging a warning */
+  throwOnError?: boolean;
 }
 
 export interface StorageCapabilities {

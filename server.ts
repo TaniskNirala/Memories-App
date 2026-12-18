@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import { configureIpv4PreferredNetwork } from './server/storage/telegram-http.ts';
+configureIpv4PreferredNetwork();
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import path from 'path';

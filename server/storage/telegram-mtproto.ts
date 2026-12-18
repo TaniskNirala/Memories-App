@@ -6,6 +6,7 @@ import { StringSession } from 'telegram/sessions/index.js';
 import { CustomFile } from 'telegram/client/uploads.js';
 import bigInt from 'big-integer';
 import { MIME_BY_EXT as SHARED_MIME_BY_EXT } from '../security/media.ts';
+import { telegramFetch } from './telegram-http.ts';
 
 const DOC_TTL_MS = 20 * 60 * 1000;
 const DOC_CACHE_MAX = 500;
@@ -422,10 +423,14 @@ export class TelegramMtprotoClient {
       const formData = new FormData();
       formData.append('file', new Blob([fileBuf]), safeName);
 
-      const res = await fetch(`${this.externalServerUrl}/upload?uploadId=${encodeURIComponent(uploadId)}`, {
-        method: 'POST',
-        body: formData,
-      });
+      const res = await telegramFetch(
+        `${this.externalServerUrl}/upload?uploadId=${encodeURIComponent(uploadId)}`,
+        {
+          method: 'POST',
+          body: formData,
+        },
+        { attempts: 1, timeoutMs: 300_000 }
+      );
 
       const data: any = await res.json().catch(() => ({}));
       if (!res.ok || data.error) {
@@ -630,9 +635,11 @@ export class TelegramMtprotoClient {
 
     if (this.mode === 'external' && this.externalServerUrl) {
       const targetUrl = `${this.externalServerUrl}/file/${msgId}?name=${encodeURIComponent(sanitizeFileName(fileName))}`;
-      const upstream = await fetch(targetUrl, {
-        headers: { Range: `bytes=${start}-${end}` },
-      });
+      const upstream = await telegramFetch(
+        targetUrl,
+        { headers: { Range: `bytes=${start}-${end}` } },
+        { attempts: 3, timeoutMs: 20_000 }
+      );
       if (!upstream.ok && upstream.status !== 206) {
         return false;
       }
@@ -738,7 +745,7 @@ export class TelegramMtprotoClient {
       headers.Range = rawRange;
     }
 
-    const upstream = await fetch(targetUrl, { headers });
+    const upstream = await telegramFetch(targetUrl, { headers }, { attempts: 3, timeoutMs: 20_000 });
     if (!upstream.ok && upstream.status !== 206) {
       return false;
     }
@@ -790,7 +797,11 @@ export class TelegramMtprotoClient {
    */
   public async downloadToBuffer(msgId: number, fileName: string): Promise<{ data: Buffer; contentType: string } | null> {
     if (this.mode === 'external' && this.externalServerUrl) {
-      const res = await fetch(`${this.externalServerUrl}/file/${msgId}?name=${encodeURIComponent(sanitizeFileName(fileName))}`);
+      const res = await telegramFetch(
+        `${this.externalServerUrl}/file/${msgId}?name=${encodeURIComponent(sanitizeFileName(fileName))}`,
+        {},
+        { attempts: 3, timeoutMs: 20_000 }
+      );
       if (!res.ok) return null;
       const arr = await res.arrayBuffer();
       return {
@@ -847,7 +858,7 @@ export class TelegramMtprotoClient {
   }> {
     if (this.mode === 'external' && this.externalServerUrl) {
       try {
-        const res = await fetch(`${this.externalServerUrl}/ping`, { signal: AbortSignal.timeout(8000) });
+        const res = await telegramFetch(`${this.externalServerUrl}/ping`, {}, { attempts: 2, timeoutMs: 8000 });
         const data: any = await res.json().catch(() => ({}));
         return {
           enabled: true,

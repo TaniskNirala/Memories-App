@@ -33,6 +33,12 @@ import {
 } from '../uploadSessions.ts';
 import { computeFileSha256 } from '../security/fileHash.ts';
 import { MB, GB } from '../limits.ts';
+import {
+  TransferError,
+  deleteUnreferencedStorageObjects,
+  listTransferTargetsForUser,
+  transferPostItems,
+} from '../posts/transferItems.ts';
 import type { Row } from '../rows.ts';
 
 // Multer disk storage setup for reliable multipart file uploads
@@ -863,6 +869,26 @@ postsRouter.post('/', async (req: AuthenticatedRequest, res) => {
   res.status(201).json({ success: true, postId });
 });
 
+// List posts editable by the current user as Move/Copy destinations
+postsRouter.get('/transfer-targets', async (req: AuthenticatedRequest, res) => {
+  try {
+    const excludePostId =
+      typeof req.query.excludePostId === 'string' && req.query.excludePostId.trim()
+        ? req.query.excludePostId.trim()
+        : undefined;
+    const targets = await listTransferTargetsForUser({
+      userId: req.user!.id,
+      userRole: req.user!.role,
+      excludePostId,
+      storage: getStorageAdapter(),
+    });
+    res.json({ targets });
+  } catch (err) {
+    logger.error('Failed to list transfer target posts:', err);
+    res.status(500).json({ error: 'Failed to load destination posts' });
+  }
+});
+
 // Get post detail with signed view URLs
 postsRouter.get('/:id', async (req: AuthenticatedRequest, res) => {
   const postId = req.params.id;
@@ -1050,18 +1076,14 @@ postsRouter.delete('/:id', async (req: AuthenticatedRequest, res) => {
   if (permanent) {
     const files = queryAll<Row>('SELECT * FROM post_files WHERE post_id = ?', [postId]);
     const storage = getStorageAdapter();
-    for (const f of files) {
-      try {
-        await storage.deleteObject(f.storage_key);
-        if (f.thumb_key && f.thumb_key !== f.storage_key) {
-          await storage.deleteObject(f.thumb_key);
-        }
-        if (f.live_video_key) {
-          await storage.deleteObject(f.live_video_key);
-        }
-      } catch (err) {
-        logger.warn('Could not delete a storage object (it may remain as an orphan):', err);
-      }
+    try {
+      await deleteUnreferencedStorageObjects(
+        storage,
+        files,
+        files.map((f) => String(f.id))
+      );
+    } catch (err) {
+      logger.warn('Could not delete a storage object (it may remain as an orphan):', err);
     }
     run("DELETE FROM item_groups WHERE item_type = 'post' AND item_id = ?", [postId]);
     run('DELETE FROM album_items WHERE post_id = ?', [postId]);
@@ -1154,11 +1176,8 @@ postsRouter.put(
         }
       }
 
-      // Delete old file from storage adapter
-      await storage.deleteObject(fileRecord.storage_key).catch(() => {});
-      if (fileRecord.thumb_key && fileRecord.thumb_key !== fileRecord.storage_key) {
-        await storage.deleteObject(fileRecord.thumb_key).catch(() => {});
-      }
+      // Delete old file from storage adapter only if no copied item still references it
+      await deleteUnreferencedStorageObjects(storage, [fileRecord], [fileId]).catch(() => {});
 
       const width = parseInt(req.body.width, 10) || 1200;
       const height = parseInt(req.body.height, 10) || 800;
@@ -1275,6 +1294,30 @@ postsRouter.post('/:id/files', async (req: AuthenticatedRequest, res) => {
   }
 });
 
+// Move or copy one or more items from this post to another existing post or a newly created post
+postsRouter.post('/:id/transfer-items', async (req: AuthenticatedRequest, res) => {
+  try {
+    const { action, fileIds, targetPostId, createNewPost } = req.body || {};
+    const result = await transferPostItems({
+      sourcePostId: req.params.id,
+      userId: req.user!.id,
+      userRole: req.user!.role,
+      action,
+      fileIds,
+      targetPostId,
+      createNewPost,
+      storage: getStorageAdapter(),
+    });
+    res.json(result);
+  } catch (err) {
+    if (err instanceof TransferError) {
+      return res.status(err.status).json({ error: err.message });
+    }
+    logger.error('Transfer items error:', err);
+    res.status(500).json({ error: 'Failed to move or copy items' });
+  }
+});
+
 // Delete single photo/file from a multi-photo post: Protected in preview; active on Render
 postsRouter.delete('/:id/files/:fileId', async (req: AuthenticatedRequest, res) => {
   if (isDeleteProtected()) {
@@ -1304,13 +1347,7 @@ postsRouter.delete('/:id/files/:fileId', async (req: AuthenticatedRequest, res) 
 
   const storage = getStorageAdapter();
   try {
-    await storage.deleteObject(fileRecord.storage_key);
-    if (fileRecord.thumb_key && fileRecord.thumb_key !== fileRecord.storage_key) {
-      await storage.deleteObject(fileRecord.thumb_key);
-    }
-    if (fileRecord.live_video_key) {
-      await storage.deleteObject(fileRecord.live_video_key);
-    }
+    await deleteUnreferencedStorageObjects(storage, [fileRecord], [fileId]);
   } catch (err) {
     logger.warn('Could not delete a storage object (it may remain as an orphan):', err);
   }
@@ -1781,13 +1818,7 @@ postsRouter.post('/duplicates/resolve', async (req: AuthenticatedRequest, res) =
   const storage = getStorageAdapter();
 
   try {
-    await storage.deleteObject(fileRecord.storage_key);
-    if (fileRecord.thumb_key && fileRecord.thumb_key !== fileRecord.storage_key) {
-      await storage.deleteObject(fileRecord.thumb_key);
-    }
-    if (fileRecord.live_video_key) {
-      await storage.deleteObject(fileRecord.live_video_key);
-    }
+    await deleteUnreferencedStorageObjects(storage, [fileRecord], [fileId]);
   } catch (err) {
     logger.warn('Could not delete a storage object (it may remain as an orphan):', err);
   }

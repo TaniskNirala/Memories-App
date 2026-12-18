@@ -1,6 +1,6 @@
 import React from 'react';
 import { FeedItem, SinglePostFeedItem, Group } from '../../types/index.ts';
-import { Sparkles, MessageSquare, Trash2, MoreHorizontal, X, Flag, Share2, ShieldAlert, SlidersHorizontal, RefreshCw, Maximize2, PencilLine, Users, ArrowUpRight } from 'lucide-react';
+import { Sparkles, MessageSquare, Trash2, MoreHorizontal, X, Flag, Share2, ShieldAlert, SlidersHorizontal, RefreshCw, Maximize2, PencilLine, Users, ArrowUpRight, ArrowRightLeft } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { Avatar, Badge, Dropdown, MenuItem, Dot } from '../ui/kit.tsx';
 import { relativeTime, accentFromName, formatCount } from '../../lib/format.ts';
@@ -18,6 +18,7 @@ export const MemoryCard: React.FC<{
   onShare: (item: FeedItem, groupId: string) => void;
   sharing: boolean;
   onEdit: (item: SinglePostFeedItem) => void;
+  onTransfer: (item: SinglePostFeedItem) => void;
   onConvert: (item: FeedItem) => void;
   onPermissions: (item: FeedItem) => void;
   onDelete: (item: FeedItem) => void;
@@ -34,6 +35,7 @@ export const MemoryCard: React.FC<{
   onShare,
   sharing,
   onEdit,
+  onTransfer,
   onConvert,
   onPermissions,
   onDelete,
@@ -117,6 +119,16 @@ export const MemoryCard: React.FC<{
                       onEdit(item);
                     }}
                   />
+                  {item.files.length > 0 && (
+                    <MenuItem
+                      icon={<ArrowRightLeft className="h-3.5 w-3.5" />}
+                      label="Move / Copy items"
+                      onClick={() => {
+                        close();
+                        onTransfer(item);
+                      }}
+                    />
+                  )}
                   <MenuItem
                     icon={<Sparkles className="h-3.5 w-3.5" />}
                     label="Convert to event"

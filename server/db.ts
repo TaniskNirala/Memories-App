@@ -124,6 +124,10 @@ async function initDb(): Promise<Db> {
   return local;
 }
 
+export function isDbReady(): boolean {
+  return dbInstance !== null;
+}
+
 export async function getDb(): Promise<Db> {
   if (dbInstance) return dbInstance;
   if (!initPromise) {

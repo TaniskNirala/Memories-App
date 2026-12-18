@@ -3,6 +3,7 @@ import { FeedItem, SinglePostFeedItem, Group } from '../types/index.ts';
 import { Lock, Sparkles, Trash2, Calendar, X, Flag, MapPin, CheckCircle2, RefreshCw, PencilLine, Plus } from 'lucide-react';
 import { useAuth, apiFetch } from '../context/AuthContext.tsx';
 import { ViewingPermissionsModal } from './ViewingPermissionsModal.tsx';
+import { MoveCopyItemModal, TransferItemsResult } from './MoveCopyItemModal.tsx';
 
 import { Modal, ModalHeader, EmptyState } from './ui/kit.tsx';
 import { monthYearLabel, accentFromName, shortDate, toDate } from '../lib/format.ts';
@@ -25,6 +26,7 @@ interface TimelineFeedProps {
   onDeletePost?: (postId: string, permanent?: boolean) => Promise<void>;
   onDeleteAlbum?: (albumId: string, permanent?: boolean) => Promise<void>;
   onMemoryUpdated?: () => void;
+  onItemsTransferred?: (result: TransferItemsResult) => void;
   isFiltered?: boolean;
   onResetFilters?: () => void;
 }
@@ -41,6 +43,7 @@ export const TimelineFeed: React.FC<TimelineFeedProps> = ({
   onDeletePost,
   onDeleteAlbum,
   onMemoryUpdated,
+  onItemsTransferred,
   isFiltered,
   onResetFilters,
 }) => {
@@ -64,6 +67,7 @@ export const TimelineFeed: React.FC<TimelineFeedProps> = ({
   const [eventPlace, setEventPlace] = useState('');
   const [convertingLoading, setConvertingLoading] = useState(false);
   const [permissionsItem, setPermissionsItem] = useState<FeedItem | null>(null);
+  const [transferItem, setTransferItem] = useState<SinglePostFeedItem | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const [isDeleteProtected, setIsDeleteProtected] = useState(true);
@@ -416,6 +420,7 @@ export const TimelineFeed: React.FC<TimelineFeedProps> = ({
                                       onShare={handleShareClick}
                                       sharing={sharingLoadingId === item.id}
                                       onEdit={handleOpenEdit}
+                                      onTransfer={setTransferItem}
                                       onConvert={openConvert}
                                       onPermissions={setPermissionsItem}
                                       onDelete={setDeleteConfirmItem}
@@ -670,6 +675,27 @@ export const TimelineFeed: React.FC<TimelineFeedProps> = ({
           onPermissionsUpdated={() => onMemoryUpdated?.()}
         />
       )}
+
+      {/* --------------------------------------------------- move / copy items */}
+      <MoveCopyItemModal
+        isOpen={Boolean(transferItem)}
+        onClose={() => setTransferItem(null)}
+        sourcePost={transferItem}
+        groups={groups}
+        onTransferred={(result) => {
+          setTransferItem(null);
+          if (onItemsTransferred) {
+            onItemsTransferred(result);
+          } else {
+            setToastMessage(
+              `${result.action === 'move' ? 'Moved' : 'Copied'} ${result.transferredCount} ${
+                result.transferredCount === 1 ? 'item' : 'items'
+              }`
+            );
+            onMemoryUpdated?.();
+          }
+        }}
+      />
     </div>
   );
 };

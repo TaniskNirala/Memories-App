@@ -1101,6 +1101,180 @@ async function runTests() {
     }
 
     // -------------------------------------------------------------
+    // Test 17: Move and Copy items between posts (existing & new post) + ref-count safe delete
+    // -------------------------------------------------------------
+    try {
+      const mayaToken = await loginUser(baseUrl, 'maya', 'secret123');
+      const samToken = await loginUser(baseUrl, 'sam', 'secret123');
+      const mayaAuth = { Authorization: `Bearer ${mayaToken}`, 'Content-Type': 'application/json' };
+      const samAuth = { Authorization: `Bearer ${samToken}`, 'Content-Type': 'application/json' };
+      const tNow = new Date().toISOString();
+
+      // Create two test files on local disk so permanent delete ref-count can be verified
+      const diskDir = path.resolve(process.cwd(), 'uploads/posts/u-maya');
+      fs.mkdirSync(diskDir, { recursive: true });
+      const sharedKey = 'posts/u-maya/transfer-shared.jpg';
+      const secondKey = 'posts/u-maya/transfer-second.jpg';
+      fs.writeFileSync(path.resolve(process.cwd(), 'uploads', sharedKey), 'shared-bytes');
+      fs.writeFileSync(path.resolve(process.cwd(), 'uploads', secondKey), 'second-bytes');
+
+      const postAId = 'p-transfer-src';
+      const postBId = 'p-transfer-dst';
+      const fileA1Id = 'pf-transfer-a1';
+      const fileA2Id = 'pf-transfer-a2';
+      const fileB1Id = 'pf-transfer-b1';
+
+      run(
+        `INSERT INTO posts (id, owner_id, caption, taken_at, uploaded_at, date_basis, is_standalone, deleted_at, created_at)
+         VALUES (?, 'u-maya', 'Source Post', ?, ?, 'taken_at', 1, NULL, ?)`,
+        [postAId, tNow, tNow, tNow]
+      );
+      run(
+        `INSERT INTO posts (id, owner_id, caption, taken_at, uploaded_at, date_basis, is_standalone, deleted_at, created_at)
+         VALUES (?, 'u-maya', 'Destination Post', ?, ?, 'taken_at', 1, NULL, ?)`,
+        [postBId, tNow, tNow, tNow]
+      );
+      run(
+        `INSERT INTO item_groups (id, item_type, item_id, group_id, added_by, is_reference, reference_status, added_at)
+         VALUES (?, 'post', ?, ?, 'u-maya', 0, 'approved', ?)`,
+        [crypto.randomUUID(), postAId, gHikersId, tNow]
+      );
+      run(
+        `INSERT INTO item_groups (id, item_type, item_id, group_id, added_by, is_reference, reference_status, added_at)
+         VALUES (?, 'post', ?, ?, 'u-maya', 0, 'approved', ?)`,
+        [crypto.randomUUID(), postBId, gHikersId, tNow]
+      );
+      run(
+        `INSERT INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type)
+         VALUES (?, ?, ?, 'photo', 0, ?, 12, 'image/jpeg')`,
+        [fileA1Id, postAId, sharedKey, sharedKey]
+      );
+      run(
+        `INSERT INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type)
+         VALUES (?, ?, ?, 'photo', 1, ?, 12, 'image/jpeg')`,
+        [fileA2Id, postAId, secondKey, secondKey]
+      );
+      run(
+        `INSERT INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type)
+         VALUES (?, ?, ?, 'photo', 0, ?, 12, 'image/jpeg')`,
+        [fileB1Id, postBId, secondKey, secondKey]
+      );
+
+      // Add a per-file comment on fileA2Id so we verify Move preserves file comments
+      run(
+        `INSERT INTO comments (id, target_type, target_id, group_id, author_id, text, created_at)
+         VALUES (?, 'file', ?, ?, 'u-maya', 'Moves with item', ?)`,
+        [crypto.randomUUID(), fileA2Id, gHikersId, tNow]
+      );
+
+      // 1. Unauthorized user (Sam) cannot transfer Maya's items or list her targets
+      const unauthTargets = await fetch(`${baseUrl}/api/posts/transfer-targets?excludePostId=${postAId}`, {
+        headers: samAuth,
+      });
+      const unauthTargetsData: any = await unauthTargets.json();
+      if ((unauthTargetsData.targets || []).some((t: any) => t.id === postBId)) {
+        throw new Error('Sam should not see Maya posts as editable transfer targets');
+      }
+      const unauthRes = await fetch(`${baseUrl}/api/posts/${postAId}/transfer-items`, {
+        method: 'POST',
+        headers: samAuth,
+        body: JSON.stringify({ action: 'copy', fileIds: [fileA1Id], targetPostId: postBId }),
+      });
+      if (unauthRes.status !== 403) {
+        throw new Error(`Expected 403 for non-owner transfer, got ${unauthRes.status}`);
+      }
+
+      // 2. Maya lists transfer targets -> includes Destination Post, excludes Source Post
+      const targetsRes = await fetch(`${baseUrl}/api/posts/transfer-targets?excludePostId=${postAId}`, {
+        headers: mayaAuth,
+      });
+      const targetsData: any = await targetsRes.json();
+      if (targetsRes.status !== 200 || !targetsData.targets?.some((t: any) => t.id === postBId)) {
+        throw new Error('Destination Post missing from transfer-targets');
+      }
+      if (targetsData.targets?.some((t: any) => t.id === postAId)) {
+        throw new Error('Excluded source post should not appear in transfer-targets');
+      }
+
+      // 3. Copy fileA1Id into a brand new post
+      const copyNewRes = await fetch(`${baseUrl}/api/posts/${postAId}/transfer-items`, {
+        method: 'POST',
+        headers: mayaAuth,
+        body: JSON.stringify({
+          action: 'copy',
+          fileIds: [fileA1Id],
+          createNewPost: { caption: 'Copied Standalone', takenAt: '2026-08-10' },
+        }),
+      });
+      const copyNewData: any = await copyNewRes.json();
+      if (!copyNewRes.ok || !copyNewData.createdNewPost || copyNewData.targetFiles?.length !== 1) {
+        throw new Error(`Copy to new post failed: ${JSON.stringify(copyNewData)}`);
+      }
+      if (copyNewData.sourceFiles?.length !== 2) {
+        throw new Error('Copy should keep both files in source post');
+      }
+
+      // Permanently deleting the copied post must NOT unlink sharedKey on disk because postAId still uses it
+      const delCopiedPostRes = await fetch(`${baseUrl}/api/posts/${copyNewData.targetPostId}`, {
+        method: 'DELETE',
+        headers: mayaAuth,
+        body: JSON.stringify({ permanent: true }),
+      });
+      if (!delCopiedPostRes.ok) {
+        throw new Error(`Failed to delete copied post: ${delCopiedPostRes.status}`);
+      }
+      if (!fs.existsSync(path.resolve(process.cwd(), 'uploads', sharedKey))) {
+        throw new Error('Permanent delete of copied post deleted shared file still referenced by original post!');
+      }
+
+      // 4. Move fileA2Id from postAId into existing postBId (preserves file ID & comments, re-indexes source)
+      const moveRes = await fetch(`${baseUrl}/api/posts/${postAId}/transfer-items`, {
+        method: 'POST',
+        headers: mayaAuth,
+        body: JSON.stringify({ action: 'move', fileIds: [fileA2Id], targetPostId: postBId }),
+      });
+      const moveData: any = await moveRes.json();
+      if (!moveRes.ok || moveData.sourcePostDeleted || moveData.sourceFiles?.length !== 1 || moveData.targetFiles?.length !== 2) {
+        throw new Error(`Move to existing post failed: ${JSON.stringify(moveData)}`);
+      }
+      const movedComments: any = await (
+        await fetch(`${baseUrl}/api/comments?targetType=file&targetId=${fileA2Id}&groupId=${gHikersId}`, {
+          headers: mayaAuth,
+        })
+      ).json();
+      if (!movedComments.comments?.some((c: any) => c.text === 'Moves with item')) {
+        throw new Error('Per-file comment did not move with the transferred item');
+      }
+
+      // 5. Move the last remaining item (fileA1Id) out of postAId -> cleans up empty source post
+      const moveLastRes = await fetch(`${baseUrl}/api/posts/${postAId}/transfer-items`, {
+        method: 'POST',
+        headers: mayaAuth,
+        body: JSON.stringify({ action: 'move', fileIds: [fileA1Id], targetPostId: postBId }),
+      });
+      const moveLastData: any = await moveLastRes.json();
+      if (!moveLastRes.ok || !moveLastData.sourcePostDeleted || moveLastData.targetFiles?.length !== 3) {
+        throw new Error(`Move last item failed: ${JSON.stringify(moveLastData)}`);
+      }
+      const removedSource = queryOne('SELECT id FROM posts WHERE id = ?', [postAId]);
+      if (removedSource) {
+        throw new Error('Empty source post should be removed when last item is moved out');
+      }
+
+      // Cleanup destination post
+      await fetch(`${baseUrl}/api/posts/${postBId}`, {
+        method: 'DELETE',
+        headers: mayaAuth,
+        body: JSON.stringify({ permanent: true }),
+      });
+
+      results.push({ name: 'Move & Copy items across existing/new posts with ref-safe cleanup', passed: true });
+    } catch (err: any) {
+      console.error('✗ FAIL: Test 17 failed:', err.message);
+      results.push({ name: 'Move & Copy items across existing/new posts with ref-safe cleanup', passed: false, error: err.message });
+    }
+
+    // -------------------------------------------------------------
     // Summary
     // -------------------------------------------------------------
     console.log('\n=======================================');

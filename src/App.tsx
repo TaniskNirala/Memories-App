@@ -16,6 +16,7 @@ import { CommandPalette, PaletteAction } from './components/CommandPalette.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { FeedItem, Group, NotificationItem, PostFile } from './types/index.ts';
+import type { TransferItemsResult } from './components/MoveCopyItemModal.tsx';
 import { RefreshCw, Upload, AlertTriangle } from 'lucide-react';
 import { Avatar, Modal, PageHero } from './components/ui/kit.tsx';
 import { FeedbackProvider, useFeedback } from './components/ui/Feedback.tsx';
@@ -529,6 +530,32 @@ const MainContent: React.FC = () => {
     fetchFeed(false);
   };
 
+  const handleItemsTransferred = (result: TransferItemsResult) => {
+    if (result.sourcePostDeleted) {
+      setFeedItems((prev) => prev.filter((entry) => entry.id !== result.sourcePostId));
+      setViewerItem((prev) => (prev?.id === result.sourcePostId ? null : prev));
+    } else if (result.action === 'move') {
+      setFeedItems((prev) =>
+        prev.map((entry) =>
+          entry.id === result.sourcePostId && entry.type === 'single_post'
+            ? { ...entry, files: result.sourceFiles }
+            : entry
+        )
+      );
+      setViewerItem((prev) =>
+        prev && prev.id === result.sourcePostId && prev.type === 'single_post'
+          ? { ...prev, files: result.sourceFiles }
+          : prev
+      );
+    }
+
+    const verb = result.action === 'move' ? 'Moved' : 'Copied';
+    const itemWord = result.transferredCount === 1 ? 'item' : 'items';
+    const destLabel = result.createdNewPost ? 'a new post' : 'another post';
+    toast(`${verb} ${result.transferredCount} ${itemWord} to ${destLabel}`, 'success');
+    fetchFeed(true);
+  };
+
   const handleDeleteAlbum = async (albumId: string, permanent: boolean = false) => {
     try {
       const res = await apiFetch(`/api/albums/${albumId}`, {
@@ -816,6 +843,7 @@ const MainContent: React.FC = () => {
                 onDeletePost={handleDeletePost}
                 onDeleteAlbum={handleDeleteAlbum}
                 onMemoryUpdated={() => fetchFeed(true)}
+                onItemsTransferred={handleItemsTransferred}
                 isFiltered={isFiltersActive}
                 onResetFilters={() => setFeedFilters(initialFeedFilters)}
               />
@@ -1018,6 +1046,7 @@ const MainContent: React.FC = () => {
           selectedGroupId={selectedGroupId}
           onCircleUpdated={fetchGroups}
           onPermissionsUpdated={() => fetchFeed(true)}
+          onItemsTransferred={handleItemsTransferred}
         />
       )}
 

@@ -27,6 +27,7 @@ import {
   CircleUser,
   RefreshCw,
   Music,
+  ArrowRightLeft,
 } from 'lucide-react';
 import { FeedItem, Group, PostFile } from '../types/index.ts';
 import { useAuth, apiFetch } from '../context/AuthContext.tsx';
@@ -36,6 +37,7 @@ import { ViewingPermissionsModal } from './ViewingPermissionsModal.tsx';
 import { TgDeletedBadge } from './TgDeletedBadge.tsx';
 import { CaptionSuggestionsModal } from './CaptionSuggestionsModal.tsx';
 import { CircleImageEditorModal, CircleImageKind } from './CircleImageEditorModal.tsx';
+import { MoveCopyItemModal, TransferItemsResult } from './MoveCopyItemModal.tsx';
 import { Avatar } from './ui/kit.tsx';
 import { isVideoMedia, isAudioMedia, getVideoPosterUrl } from '../utils/videoThumbnail.ts';
 import { isLivePhotoMedia } from '../utils/livePhoto.ts';
@@ -58,6 +60,7 @@ interface MediaViewerModalProps {
   selectedGroupId?: string;
   onCircleUpdated?: () => void;
   onPermissionsUpdated?: (updatedPlacements?: any[], visibilityOverride?: string | null) => void;
+  onItemsTransferred?: (result: TransferItemsResult) => void;
 }
 
 export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
@@ -76,6 +79,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   selectedGroupId,
   onCircleUpdated,
   onPermissionsUpdated,
+  onItemsTransferred,
 }) => {
   const { user, isAdmin } = useAuth();
   const [fileIndex, setFileIndex] = useState(initialIndex);
@@ -89,6 +93,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   const [isPermissionsModalOpen, setIsPermissionsModalOpen] = useState(false);
   const [isCaptionSuggestionsOpen, setIsCaptionSuggestionsOpen] = useState(false);
   const [circleImageKind, setCircleImageKind] = useState<CircleImageKind | null>(null);
+  const [transferFileIds, setTransferFileIds] = useState<string[] | null>(null);
   const [captionToast, setCaptionToast] = useState<string | null>(null);
   const [showConvertPostToEvent, setShowConvertPostToEvent] = useState(false);
   const [postEventTitle, setPostEventTitle] = useState('');
@@ -129,6 +134,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
       setFileIndex(initialIndex || 0);
       setShowDeleteConfirm(false);
       setDeleteTargetPhoto(null);
+      setTransferFileIds(null);
       if (initialMode) {
         setViewMode(initialMode);
       } else if (item.type === 'single_post' && item.files.length > 1) {
@@ -563,6 +569,22 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
             </button>
           )}
 
+          {/* Move or Copy items to another post */}
+          {(canDelete || isAdmin || item.owner?.id === user?.id) && item.type === 'single_post' && files.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                const targetId = isExpandedView && currentFile ? currentFile.id : files[0]?.id;
+                setTransferFileIds(targetId ? [targetId] : []);
+              }}
+              className="p-2 sm:px-3 sm:py-1.5 rounded-full bg-white/10 hover:bg-amber-500/20 text-white hover:text-amber-300 transition flex items-center gap-1.5 text-xs font-semibold shrink-0 cursor-pointer"
+              title="Move or copy item to another post"
+            >
+              <ArrowRightLeft className="w-3.5 h-3.5 text-amber-400" />
+              <span className="hidden sm:inline">Move / Copy</span>
+            </button>
+          )}
+
           {/* Convert Album/Memory to Event Button */}
           {(canDelete || isAdmin || item.owner?.id === user?.id) && item.type === 'single_post' && (
             <button
@@ -897,34 +919,50 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                   </div>
                   {file.tgDeleted && <TgDeletedBadge compact />}
 
-                  {/* Edit Photo Button on Thumbnail in Grid */}
-                  {(canDelete || isAdmin || item.owner?.id === user?.id) && (!file.fileType || file.fileType === 'photo') && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setFileIndex(idx);
-                        setIsEditorOpen(true);
-                      }}
-                      className="absolute top-2 right-9 p-1.5 rounded-full bg-black/80 hover:bg-amber-500 text-[var(--text-secondary)] hover:text-neutral-950 border border-white/20 transition opacity-100 sm:opacity-0 sm:group-hover:opacity-100 z-10 shadow-md"
-                      title={`Crop & Rotate Photo #${idx + 1}`}
-                    >
-                      <Crop className="w-3.5 h-3.5" />
-                    </button>
-                  )}
+                  {/* Thumbnail quick actions cluster (Move/Copy, Crop, Delete) */}
+                  <div className="absolute top-2 right-2 z-10 flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition">
+                    {(canDelete || isAdmin || item.owner?.id === user?.id) && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setTransferFileIds([file.id]);
+                        }}
+                        aria-label={`Move or copy item #${idx + 1}`}
+                        title={`Move or copy item #${idx + 1}`}
+                        className="p-1.5 rounded-full bg-black/80 hover:bg-amber-500 text-[var(--text-secondary)] hover:text-neutral-950 border border-white/20 transition shadow-md cursor-pointer"
+                      >
+                        <ArrowRightLeft className="w-3.5 h-3.5" />
+                      </button>
+                    )}
 
-                  {/* Delete Single Photo Button on Thumbnail in Grid */}
-                  {canDelete && files.length > 1 && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setDeleteTargetPhoto({ id: file.id, index: idx });
-                      }}
-                      className="absolute top-2 right-2 p-1.5 rounded-full bg-black/80 hover:bg-rose-600 text-[var(--text-secondary)] hover:text-white border border-white/20 transition opacity-100 sm:opacity-0 sm:group-hover:opacity-100 z-10 shadow-md"
-                      title={`Delete Photo #${idx + 1}`}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  )}
+                    {(canDelete || isAdmin || item.owner?.id === user?.id) && (!file.fileType || file.fileType === 'photo') && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setFileIndex(idx);
+                          setIsEditorOpen(true);
+                        }}
+                        className="p-1.5 rounded-full bg-black/80 hover:bg-amber-500 text-[var(--text-secondary)] hover:text-neutral-950 border border-white/20 transition shadow-md"
+                        title={`Crop & Rotate Photo #${idx + 1}`}
+                      >
+                        <Crop className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+
+                    {canDelete && files.length > 1 && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDeleteTargetPhoto({ id: file.id, index: idx });
+                        }}
+                        className="p-1.5 rounded-full bg-black/80 hover:bg-rose-600 text-[var(--text-secondary)] hover:text-white border border-white/20 transition shadow-md"
+                        title={`Delete Photo #${idx + 1}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
 
                   {/* Per-photo comment button on Thumbnail in Grid */}
                   <button
@@ -1618,6 +1656,29 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
             );
             setTimeout(() => setCaptionToast(null), 3000);
             if (onCircleUpdated) onCircleUpdated();
+          }}
+        />
+      )}
+
+      {/* Move or Copy Items to Another Post */}
+      {transferFileIds !== null && item.type === 'single_post' && (
+        <MoveCopyItemModal
+          isOpen={true}
+          onClose={() => setTransferFileIds(null)}
+          sourcePost={item}
+          initialFileIds={transferFileIds}
+          groups={groups}
+          onTransferred={(result) => {
+            setTransferFileIds(null);
+            if (!result.sourcePostDeleted) {
+              setCaptionToast(
+                `${result.action === 'move' ? 'Moved' : 'Copied'} ${result.transferredCount} ${
+                  result.transferredCount === 1 ? 'item' : 'items'
+                } ${result.createdNewPost ? 'to new post' : 'to post'}`
+              );
+              setTimeout(() => setCaptionToast(null), 3000);
+            }
+            onItemsTransferred?.(result);
           }}
         />
       )}

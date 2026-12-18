@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
-import { queryOne, queryAll, run } from '../db.ts';
+import { isDbReady, queryOne, queryAll, run } from '../db.ts';
 import { hashToken } from '../security/tokens.ts';
 import { SESSION_TTL_MS, SESSION_RENEW_BELOW_MS, setSessionCookie } from '../security/session.ts';
 import { logger } from '../logger.ts';
@@ -24,6 +24,10 @@ export interface AuthenticatedRequest extends Request {
 }
 
 export function authMiddleware(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  if (!isDbReady()) {
+    return next();
+  }
+
   let token = req.headers.authorization?.replace(/^Bearer\s+/i, '');
   if (!token) {
     token = req.cookies?.kinfolk_session;

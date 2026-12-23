@@ -290,6 +290,8 @@ export function isLivePhotoMedia(
   media?: { liveVideoUrl?: string | null; liveVideoKey?: string | null; fileType?: string } | null
 ): boolean {
   if (!media) return false;
-  if (media.fileType === 'video' || media.fileType === 'audio') return false;
+  if (media.fileType === 'video' || media.fileType === 'audio' || media.fileType === 'pdf' || media.fileType === 'html') {
+    return false;
+  }
   return Boolean(media.liveVideoUrl || media.liveVideoKey);
 }

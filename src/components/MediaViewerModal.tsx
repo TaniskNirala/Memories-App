@@ -28,6 +28,14 @@ import {
   RefreshCw,
   Music,
   ArrowRightLeft,
+  Copy,
+  Check,
+  Download,
+  FileText,
+  FileCode2,
+  ExternalLink,
+  Eye,
+  Code2,
 } from 'lucide-react';
 import { FeedItem, Group, PostFile } from '../types/index.ts';
 import { useAuth, apiFetch } from '../context/AuthContext.tsx';
@@ -40,6 +48,14 @@ import { CircleImageEditorModal, CircleImageKind } from './CircleImageEditorModa
 import { MoveCopyItemModal, TransferItemsResult } from './MoveCopyItemModal.tsx';
 import { Avatar } from './ui/kit.tsx';
 import { isVideoMedia, isAudioMedia, getVideoPosterUrl } from '../utils/videoThumbnail.ts';
+import {
+  isPdfMedia,
+  isHtmlMedia,
+  isDocumentMedia,
+  getMediaNoun,
+  getMediaDisplayName,
+} from '../utils/mediaTypes.ts';
+import { copyMediaToClipboard, downloadMediaFile } from '../utils/mediaActions.ts';
 import { isLivePhotoMedia } from '../utils/livePhoto.ts';
 import { withCompatParam, isNonWebMediaUrl, triggerVideoCompatFallback } from '../utils/mediaCompat.ts';
 import { LivePhotoBadge, LivePhotoPlayer } from './LivePhotoPlayer.tsx';
@@ -102,6 +118,16 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
   const [isConvertingPost, setIsConvertingPost] = useState(false);
   const [isDeleteProtected, setIsDeleteProtected] = useState(true);
   const [convertingNotice, setConvertingNotice] = useState<{ label: string; pct: number } | null>(null);
+  const [isCopying, setIsCopying] = useState(false);
+  const [justCopied, setJustCopied] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [htmlViewMode, setHtmlViewMode] = useState<'preview' | 'source'>('preview');
+  const [htmlDocState, setHtmlDocState] = useState<{
+    key: string;
+    loading: boolean;
+    content: string | null;
+    error: string | null;
+  }>({ key: '', loading: false, content: null, error: null });
 
   useEffect(() => {
     apiFetch('/api/config')
@@ -170,7 +196,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
       setConvertingNotice(null);
       return;
     }
-    if (isNonWebMediaUrl(activeFileForEffect.viewUrl)) {
+    if (!isDocumentMedia(activeFileForEffect) && isNonWebMediaUrl(activeFileForEffect.viewUrl)) {
       const label = isVideoMedia(activeFileForEffect)
         ? 'Converting video for your browser…'
         : isAudioMedia(activeFileForEffect)
@@ -180,6 +206,43 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     } else {
       setConvertingNotice(null);
     }
+  }, [isOpen, isExpandedView, activeFileIdForEffect]);
+
+  // Reset HTML view mode & fetch HTML text safely when viewing an HTML file in expanded mode
+  useEffect(() => {
+    setJustCopied(false);
+    setHtmlViewMode('preview');
+    if (!isOpen || !isExpandedView || !activeFileForEffect || !isHtmlMedia(activeFileForEffect)) {
+      return;
+    }
+    const url = activeFileForEffect.viewUrl;
+    if (!url) {
+      setHtmlDocState({ key: activeFileIdForEffect, loading: false, content: null, error: 'Missing file URL' });
+      return;
+    }
+    let cancelled = false;
+    setHtmlDocState({ key: activeFileIdForEffect, loading: true, content: null, error: null });
+    fetch(url, { credentials: 'include' })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        if (!cancelled) {
+          setHtmlDocState({ key: activeFileIdForEffect, loading: false, content: text, error: null });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setHtmlDocState({
+            key: activeFileIdForEffect,
+            loading: false,
+            content: null,
+            error: 'Could not load HTML preview. You can still download the file.',
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, isExpandedView, activeFileIdForEffect]);
 
   useEffect(() => {
@@ -483,15 +546,106 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
             </div>
           )}
 
+          {/* Copy & Download currently viewed file */}
+          {currentFile && isExpandedView && !currentFile.tgDeleted && (
+            <>
+              <button
+                type="button"
+                disabled={isCopying}
+                onClick={async () => {
+                  if (isCopying) return;
+                  setIsCopying(true);
+                  try {
+                    const activeHtml =
+                      isHtmlMedia(currentFile) && htmlDocState.key === activeFileIdForEffect
+                        ? htmlDocState.content
+                        : null;
+                    const result = await copyMediaToClipboard(currentFile, { htmlText: activeHtml });
+                    if (result.ok) {
+                      setJustCopied(true);
+                      setTimeout(() => setJustCopied(false), 1800);
+                    }
+                    setCaptionToast(result.message);
+                    setTimeout(() => setCaptionToast(null), 2600);
+                  } finally {
+                    setIsCopying(false);
+                  }
+                }}
+                aria-label={
+                  isHtmlMedia(currentFile)
+                    ? 'Copy HTML'
+                    : isVideoMedia(currentFile) || isAudioMedia(currentFile) || isPdfMedia(currentFile)
+                      ? 'Copy Link'
+                      : 'Copy Image'
+                }
+                title={
+                  isHtmlMedia(currentFile)
+                    ? 'Copy HTML source'
+                    : isVideoMedia(currentFile) || isAudioMedia(currentFile) || isPdfMedia(currentFile)
+                      ? 'Copy direct link'
+                      : 'Copy image to clipboard'
+                }
+                className="p-2 sm:px-3 sm:py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-white transition flex items-center gap-1.5 text-xs font-semibold shrink-0 whitespace-nowrap disabled:opacity-50 cursor-pointer"
+              >
+                {isCopying ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                ) : justCopied ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 text-amber-400" />
+                )}
+                <span className="hidden sm:inline">
+                  {justCopied
+                    ? 'Copied'
+                    : isHtmlMedia(currentFile)
+                      ? 'Copy HTML'
+                      : isVideoMedia(currentFile) || isAudioMedia(currentFile) || isPdfMedia(currentFile)
+                        ? 'Copy Link'
+                        : 'Copy'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isDownloading}
+                onClick={async () => {
+                  if (isDownloading) return;
+                  setIsDownloading(true);
+                  try {
+                    const result = await downloadMediaFile(
+                      currentFile,
+                      item.caption || undefined,
+                      hasMultiplePhotos ? fileIndex : undefined
+                    );
+                    setCaptionToast(result.message);
+                    setTimeout(() => setCaptionToast(null), 2600);
+                  } finally {
+                    setIsDownloading(false);
+                  }
+                }}
+                aria-label="Download file"
+                title={`Download ${getMediaNoun(currentFile).toLowerCase()}`}
+                className="p-2 sm:px-3 sm:py-1.5 rounded-full bg-white/10 hover:bg-amber-500/25 text-white hover:text-amber-300 transition flex items-center gap-1.5 text-xs font-semibold shrink-0 whitespace-nowrap disabled:opacity-50 cursor-pointer"
+              >
+                {isDownloading ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                ) : (
+                  <Download className="w-3.5 h-3.5 text-amber-400" />
+                )}
+                <span className="hidden sm:inline">Download</span>
+              </button>
+            </>
+          )}
+
           {/* Add More Photos to Event */}
           {(canDelete || isAdmin || item.owner?.id === user?.id) && (
             <button
               onClick={() => setIsAddPhotosModalOpen(true)}
-              className="px-3 py-1.5 rounded-full bg-gradient-to-r from-amber-500/20 to-rose-500/20 border border-amber-500/30 text-amber-300 hover:text-white hover:border-amber-400 transition flex items-center gap-1.5 text-xs font-semibold shadow-xs"
+              className="p-2 xl:px-3 xl:py-1.5 rounded-full bg-gradient-to-r from-amber-500/20 to-rose-500/20 border border-amber-500/30 text-amber-300 hover:text-white hover:border-amber-400 transition flex items-center gap-1.5 text-xs font-semibold shadow-xs shrink-0 whitespace-nowrap"
               title="Add More Photos to this Event"
             >
               <Plus className="w-3.5 h-3.5 text-amber-400" />
-              <span className="hidden sm:inline">Add Photos</span>
+              <span className="hidden xl:inline">Add Photos</span>
             </button>
           )}
 
@@ -499,11 +653,11 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
           {currentFile && (!currentFile.fileType || currentFile.fileType === 'photo') && (canDelete || isAdmin || item.owner?.id === user?.id) && (
             <button
               onClick={() => setIsEditorOpen(true)}
-              className="px-3 py-1.5 rounded-full bg-white/10 hover:bg-amber-500/20 text-white hover:text-amber-300 transition flex items-center gap-1.5 text-xs font-semibold"
+              className="p-2 xl:px-3 xl:py-1.5 rounded-full bg-white/10 hover:bg-amber-500/20 text-white hover:text-amber-300 transition flex items-center gap-1.5 text-xs font-semibold shrink-0 whitespace-nowrap"
               title="Crop & Rotate Photo"
             >
               <Crop className="w-3.5 h-3.5 text-amber-400" />
-              <span className="hidden sm:inline">Edit Photo</span>
+              <span className="hidden xl:inline">Edit Photo</span>
             </button>
           )}
 
@@ -519,19 +673,19 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
               <>
                 <button
                   onClick={() => setCircleImageKind('banner')}
-                  className="p-2 sm:px-3 sm:py-1.5 rounded-full bg-white/10 hover:bg-amber-500/20 text-white hover:text-amber-300 transition flex items-center gap-1.5 text-xs font-semibold shrink-0"
+                  className="p-2 2xl:px-3 2xl:py-1.5 rounded-full bg-white/10 hover:bg-amber-500/20 text-white hover:text-amber-300 transition flex items-center gap-1.5 text-xs font-semibold shrink-0 whitespace-nowrap"
                   title="Set as Circle Banner (with crop)"
                 >
                   <ImageIcon className="w-3.5 h-3.5 text-amber-400" />
-                  <span className="hidden sm:inline">Set as Circle Banner</span>
+                  <span className="hidden 2xl:inline">Set as Circle Banner</span>
                 </button>
                 <button
                   onClick={() => setCircleImageKind('icon')}
-                  className="p-2 sm:px-3 sm:py-1.5 rounded-full bg-white/10 hover:bg-amber-500/20 text-white hover:text-amber-300 transition flex items-center gap-1.5 text-xs font-semibold shrink-0"
+                  className="p-2 2xl:px-3 2xl:py-1.5 rounded-full bg-white/10 hover:bg-amber-500/20 text-white hover:text-amber-300 transition flex items-center gap-1.5 text-xs font-semibold shrink-0 whitespace-nowrap"
                   title="Set as Circle Icon (with crop)"
                 >
                   <CircleUser className="w-3.5 h-3.5 text-amber-400" />
-                  <span className="hidden sm:inline">Set as Circle Icon</span>
+                  <span className="hidden 2xl:inline">Set as Circle Icon</span>
                 </button>
               </>
             )}
@@ -539,7 +693,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
           {/* Share to circle */}
           <button
             onClick={() => onOpenShareModal(item)}
-            className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition"
+            className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition shrink-0"
             title="Share to Circle"
           >
             <Share2 className="w-4 h-4" />
@@ -549,11 +703,11 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
           {(canDelete || isAdmin || item.owner?.id === user?.id) && (
             <button
               onClick={() => setIsPermissionsModalOpen(true)}
-              className="p-2 sm:px-3 sm:py-1.5 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 hover:text-white transition flex items-center gap-1.5 text-xs font-semibold shadow-xs shrink-0"
+              className="p-2 xl:px-3 xl:py-1.5 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 hover:text-white transition flex items-center gap-1.5 text-xs font-semibold shadow-xs shrink-0 whitespace-nowrap"
               title="Adjust Viewing Permissions"
             >
               <Shield className="w-3.5 h-3.5 text-amber-400" />
-              <span className="hidden sm:inline">Permissions</span>
+              <span className="hidden xl:inline">Permissions</span>
             </button>
           )}
 
@@ -561,11 +715,11 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
           {(canDelete || isAdmin || item.owner?.id === user?.id) && item.type === 'single_post' && (
             <button
               onClick={() => setIsCaptionSuggestionsOpen(true)}
-              className="px-3 py-1.5 rounded-full bg-gradient-to-r from-amber-500/20 to-rose-500/20 hover:from-amber-500/30 hover:to-rose-500/30 border border-amber-500/30 text-amber-300 hover:text-white transition flex items-center gap-1.5 text-xs font-semibold shadow-xs cursor-pointer"
+              className="p-2 xl:px-3 xl:py-1.5 rounded-full bg-gradient-to-r from-amber-500/20 to-rose-500/20 hover:from-amber-500/30 hover:to-rose-500/30 border border-amber-500/30 text-amber-300 hover:text-white transition flex items-center gap-1.5 text-xs font-semibold shadow-xs shrink-0 whitespace-nowrap cursor-pointer"
               title="View AI caption suggestions (does not override)"
             >
               <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-              <span className="hidden sm:inline">Caption Ideas</span>
+              <span className="hidden xl:inline">Caption Ideas</span>
             </button>
           )}
 
@@ -577,11 +731,11 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                 const targetId = isExpandedView && currentFile ? currentFile.id : files[0]?.id;
                 setTransferFileIds(targetId ? [targetId] : []);
               }}
-              className="p-2 sm:px-3 sm:py-1.5 rounded-full bg-white/10 hover:bg-amber-500/20 text-white hover:text-amber-300 transition flex items-center gap-1.5 text-xs font-semibold shrink-0 cursor-pointer"
+              className="p-2 xl:px-3 xl:py-1.5 rounded-full bg-white/10 hover:bg-amber-500/20 text-white hover:text-amber-300 transition flex items-center gap-1.5 text-xs font-semibold shrink-0 whitespace-nowrap cursor-pointer"
               title="Move or copy item to another post"
             >
               <ArrowRightLeft className="w-3.5 h-3.5 text-amber-400" />
-              <span className="hidden sm:inline">Move / Copy</span>
+              <span className="hidden xl:inline">Move / Copy</span>
             </button>
           )}
 
@@ -594,42 +748,42 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                 setPostEventPlace('');
                 setShowConvertPostToEvent(true);
               }}
-              className="px-3 py-1.5 rounded-full bg-gradient-to-r from-amber-500/20 to-rose-500/20 hover:from-amber-500/30 hover:to-rose-500/30 border border-amber-500/30 text-amber-300 hover:text-white transition flex items-center gap-1.5 text-xs font-semibold shadow-xs cursor-pointer"
+              className="p-2 xl:px-3 xl:py-1.5 rounded-full bg-gradient-to-r from-amber-500/20 to-rose-500/20 hover:from-amber-500/30 hover:to-rose-500/30 border border-amber-500/30 text-amber-300 hover:text-white transition flex items-center gap-1.5 text-xs font-semibold shadow-xs shrink-0 whitespace-nowrap cursor-pointer"
               title="Convert this memory into an interactive event with attendees & notes"
             >
               <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-              <span className="hidden sm:inline">To Event</span>
+              <span className="hidden xl:inline">To Event</span>
             </button>
           )}
 
           {/* Preview delete lock badge */}
           {(isOwner || isAdmin) && isDeleteProtected && (
             <div
-              className="px-2.5 py-1 text-[11px] text-amber-400 font-medium flex items-center gap-1.5 bg-amber-500/10 rounded-full border border-amber-500/20"
+              className="px-2.5 py-1 text-[11px] text-amber-400 font-medium flex items-center gap-1.5 bg-amber-500/10 rounded-full border border-amber-500/20 shrink-0 whitespace-nowrap"
               title="Deletion is locked in AI Studio preview to safeguard your uploaded photos. Delete is fully available on Render."
             >
               <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-amber-400" />
-              <span className="hidden sm:inline">Delete locked in preview</span>
+              <span className="hidden xl:inline">Delete locked in preview</span>
             </div>
           )}
 
           {/* Delete Buttons */}
           {canDelete && (
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 shrink-0">
               {hasMultiplePhotos && currentFile && (
                 <button
                   onClick={() => setDeleteTargetPhoto({ id: currentFile.id, index: fileIndex })}
-                  className="px-2.5 py-1.5 rounded-full bg-white/10 hover:bg-amber-500/25 text-amber-300 transition flex items-center gap-1.5 text-xs font-semibold"
+                  className="p-2 xl:px-2.5 xl:py-1.5 rounded-full bg-white/10 hover:bg-amber-500/25 text-amber-300 transition flex items-center gap-1.5 text-xs font-semibold shrink-0 whitespace-nowrap"
                   title={`Delete Photo #${fileIndex + 1} only`}
                 >
                   <Trash2 className="w-3.5 h-3.5 text-amber-400" />
-                  <span className="hidden sm:inline">Delete Photo #{fileIndex + 1}</span>
+                  <span className="hidden xl:inline">Delete Photo #{fileIndex + 1}</span>
                 </button>
               )}
 
               <button
                 onClick={() => setShowDeleteConfirm(true)}
-                className="p-2 rounded-full bg-white/10 hover:bg-rose-500/30 text-rose-400 transition"
+                className="p-2 rounded-full bg-white/10 hover:bg-rose-500/30 text-rose-400 transition shrink-0"
                 title={hasMultiplePhotos ? "Delete Memory Options" : "Delete Memory"}
               >
                 <Trash2 className="w-4 h-4" />
@@ -845,6 +999,22 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                       <Music className="w-6 h-6" />
                       <span className="text-[10px] font-semibold text-white/80 uppercase tracking-wider">Audio</span>
                     </div>
+                  ) : isPdfMedia(file) ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-rose-950/80 to-neutral-950 text-rose-300 p-2 text-center gap-1">
+                      <FileText className="w-6 h-6" />
+                      <span className="text-[10px] font-bold text-white/85 uppercase tracking-wider">PDF</span>
+                      <span className="text-[9px] text-white/60 line-clamp-1 max-w-[90%]">
+                        {getMediaDisplayName(file, 'document.pdf')}
+                      </span>
+                    </div>
+                  ) : isHtmlMedia(file) ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-sky-950/80 to-neutral-950 text-sky-300 p-2 text-center gap-1">
+                      <FileCode2 className="w-6 h-6" />
+                      <span className="text-[10px] font-bold text-white/85 uppercase tracking-wider">HTML</span>
+                      <span className="text-[9px] text-white/60 line-clamp-1 max-w-[90%]">
+                        {getMediaDisplayName(file, 'page.html')}
+                      </span>
+                    </div>
                   ) : isVideoMedia(file) ? (
                     <>
                       {getVideoPosterUrl(file) ? (
@@ -913,7 +1083,15 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                   {/* Corner Badge */}
                   <div className="absolute top-2 left-2 flex items-center gap-1.5 z-10">
                     <div className="px-2 py-0.5 rounded-md bg-black/75 text-white text-[10px] font-mono border border-white/10">
-                      {isAudioMedia(file) ? `AUDIO #${idx + 1}` : isVideoMedia(file) ? `VIDEO #${idx + 1}` : `#${idx + 1}`}
+                      {isAudioMedia(file)
+                        ? `AUDIO #${idx + 1}`
+                        : isVideoMedia(file)
+                          ? `VIDEO #${idx + 1}`
+                          : isPdfMedia(file)
+                            ? `PDF #${idx + 1}`
+                            : isHtmlMedia(file)
+                              ? `HTML #${idx + 1}`
+                              : `#${idx + 1}`}
                     </div>
                     {isLivePhotoMedia(file) && <LivePhotoBadge />}
                   </div>
@@ -971,7 +1149,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                       e.stopPropagation();
                       onOpenComments(item, file);
                     }}
-                    aria-label={`Comment on ${isVideoMedia(file) ? 'video' : isAudioMedia(file) ? 'audio' : 'photo'} #${idx + 1}`}
+                    aria-label={`Comment on ${getMediaNoun(file).toLowerCase()} #${idx + 1}`}
                     title={`Comment on #${idx + 1}`}
                     className={`absolute bottom-2 right-2 z-10 h-8 px-2.5 rounded-full border text-[11px] font-semibold flex items-center gap-1 shadow-md transition whitespace-nowrap cursor-pointer ${
                       (file.commentsCount || 0) > 0
@@ -1019,7 +1197,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
       {(viewMode === 'expanded' || !hasMultiplePhotos) && (
         <div className="relative w-full h-full flex flex-col items-center justify-center pt-14 pb-40 sm:pb-32 overflow-hidden">
           {/* Floating Zoom Controls Bar (photos only) */}
-          {currentFile && !isVideoMedia(currentFile) && !isAudioMedia(currentFile) && (
+          {currentFile && !isVideoMedia(currentFile) && !isAudioMedia(currentFile) && !isDocumentMedia(currentFile) && (
             <div className="absolute top-16 right-4 sm:top-18 sm:right-6 z-30 flex items-center gap-1 bg-black/80 backdrop-blur-md border border-white/20 rounded-full px-2 py-1 shadow-2xl text-white text-xs">
               <button
                 onClick={() => {
@@ -1124,6 +1302,101 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                   }}
                   className="w-full"
                 />
+              </div>
+            </div>
+          ) : currentFile && isPdfMedia(currentFile) ? (
+            <div className="relative w-full flex-1 flex flex-col items-center justify-center px-3 sm:px-14 min-h-0">
+              <div className="w-full max-w-5xl flex-1 max-h-[75vh] flex flex-col rounded-2xl overflow-hidden border border-white/15 bg-neutral-900 shadow-2xl">
+                <div className="flex items-center justify-between gap-2 px-3.5 py-2 bg-neutral-950/90 border-b border-white/10 text-xs text-white">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FileText className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span className="font-semibold truncate">
+                      {getMediaDisplayName(currentFile, item.caption || 'document.pdf')}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <a
+                      href={currentFile.viewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-medium flex items-center gap-1 transition"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span className="hidden sm:inline">Open PDF</span>
+                    </a>
+                  </div>
+                </div>
+                <iframe
+                  key={currentFile.viewUrl || currentFile.id}
+                  src={currentFile.viewUrl}
+                  title={item.caption || getMediaDisplayName(currentFile, 'PDF preview')}
+                  className="w-full flex-1 bg-white border-0"
+                />
+              </div>
+            </div>
+          ) : currentFile && isHtmlMedia(currentFile) ? (
+            <div className="relative w-full flex-1 flex flex-col items-center justify-center px-3 sm:px-14 min-h-0">
+              <div className="w-full max-w-5xl flex-1 max-h-[75vh] flex flex-col rounded-2xl overflow-hidden border border-white/15 bg-neutral-900 shadow-2xl">
+                <div className="flex items-center justify-between gap-2 px-3.5 py-2 bg-neutral-950/90 border-b border-white/10 text-xs text-white">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FileCode2 className="w-4 h-4 text-sky-400 shrink-0" />
+                    <span className="font-semibold truncate">
+                      {getMediaDisplayName(currentFile, item.caption || 'page.html')}
+                    </span>
+                    <span className="hidden md:inline px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/25 text-sky-300 text-[10px] font-medium">
+                      Sandboxed
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 bg-white/10 rounded-lg p-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setHtmlViewMode('preview')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                        htmlViewMode === 'preview'
+                          ? 'bg-amber-500 text-neutral-950'
+                          : 'text-white/75 hover:text-white'
+                      }`}
+                    >
+                      <Eye className="w-3 h-3" />
+                      <span>Preview</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHtmlViewMode('source')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                        htmlViewMode === 'source'
+                          ? 'bg-amber-500 text-neutral-950'
+                          : 'text-white/75 hover:text-white'
+                      }`}
+                    >
+                      <Code2 className="w-3 h-3" />
+                      <span>Source</span>
+                    </button>
+                  </div>
+                </div>
+                {htmlDocState.loading || htmlDocState.key !== activeFileIdForEffect ? (
+                  <div className="flex-1 flex flex-col items-center justify-center gap-2 text-white/70 text-xs">
+                    <RefreshCw className="w-5 h-5 animate-spin text-sky-400" />
+                    <span>Loading HTML preview…</span>
+                  </div>
+                ) : htmlDocState.error || htmlDocState.content === null ? (
+                  <div className="flex-1 flex flex-col items-center justify-center gap-2 text-center px-6 text-white/75 text-sm">
+                    <AlertCircle className="w-6 h-6 text-amber-400" />
+                    <p>{htmlDocState.error || 'Could not load HTML file.'}</p>
+                  </div>
+                ) : htmlViewMode === 'preview' ? (
+                  <iframe
+                    key={`html-sandbox-${currentFile.id}`}
+                    sandbox=""
+                    srcDoc={htmlDocState.content}
+                    title={item.caption || getMediaDisplayName(currentFile, 'HTML preview')}
+                    className="w-full flex-1 bg-white border-0"
+                  />
+                ) : (
+                  <pre className="w-full flex-1 overflow-auto p-4 bg-neutral-950 text-sky-100/90 text-xs font-mono leading-relaxed whitespace-pre-wrap break-words select-text">
+                    <code>{htmlDocState.content}</code>
+                  </pre>
+                )}
               </div>
             </div>
           ) : (
@@ -1328,7 +1601,7 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                       <>
                         <span>•</span>
                         <span className="text-amber-300 font-medium">
-                          Photo {fileIndex + 1} of {files.length}
+                          {currentFile ? getMediaNoun(currentFile) : 'Item'} {fileIndex + 1} of {files.length}
                         </span>
                       </>
                     )}
@@ -1349,17 +1622,12 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                       <button
                         type="button"
                         onClick={() => onOpenComments(item, currentFile)}
-                        aria-label={`Comment on ${isVideoMedia(currentFile) ? 'video' : isAudioMedia(currentFile) ? 'audio' : 'photo'} #${fileIndex + 1}`}
+                        aria-label={`Comment on ${getMediaNoun(currentFile).toLowerCase()} #${fileIndex + 1}`}
                         className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-neutral-950 text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer shadow-md"
                       >
                         <MessageSquare className="w-3.5 h-3.5 shrink-0" />
                         <span>
-                          {isVideoMedia(currentFile)
-                            ? `Video #${fileIndex + 1}`
-                            : isAudioMedia(currentFile)
-                              ? `Audio #${fileIndex + 1}`
-                              : `Photo #${fileIndex + 1}`}{' '}
-                          Comments ({formatCount(currentFile.commentsCount || 0)})
+                          {getMediaNoun(currentFile)} #{fileIndex + 1} Comments ({formatCount(currentFile.commentsCount || 0)})
                         </span>
                       </button>
                       <button
@@ -1397,7 +1665,19 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                           : 'border-white/20 opacity-60 hover:opacity-100 hover:border-white/60'
                       }`}
                     >
-                      {isVideoMedia(f) ? (
+                      {isAudioMedia(f) ? (
+                        <div className="w-full h-full flex items-center justify-center bg-neutral-900 text-amber-400">
+                          <Music className="w-4 h-4" />
+                        </div>
+                      ) : isPdfMedia(f) ? (
+                        <div className="w-full h-full flex items-center justify-center bg-rose-950/70 text-rose-300">
+                          <FileText className="w-4 h-4" />
+                        </div>
+                      ) : isHtmlMedia(f) ? (
+                        <div className="w-full h-full flex items-center justify-center bg-sky-950/70 text-sky-300">
+                          <FileCode2 className="w-4 h-4" />
+                        </div>
+                      ) : isVideoMedia(f) ? (
                         <>
                           {getVideoPosterUrl(f) ? (
                             <img

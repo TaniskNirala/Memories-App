@@ -26,6 +26,7 @@ import {
   needsImageConversion,
   readFileHeader,
 } from './heic.ts';
+import { isDocumentMime, isDocumentName } from '../security/media.ts';
 
 const MP4_WEB_VIDEO_CODECS = new Set(['h264']);
 const MP4_WEB_AUDIO_CODECS = new Set(['aac', 'mp3']);
@@ -327,6 +328,9 @@ export async function makeWebCompatible(
   opts: MakeWebCompatibleOptions = {}
 ): Promise<CompatResult> {
   if (process.env.DISABLE_MEDIA_CONVERSION === '1') return { converted: false };
+  if (isDocumentMime(file.mimetype) || isDocumentName(file.originalname || file.filename)) {
+    return { converted: false };
+  }
   const ext = path.extname(file.filename || file.originalname || '').toLowerCase();
   const header = readFileHeader(file.path, 64);
   const detected = header ? detectBufferFormat(header) : 'unknown';

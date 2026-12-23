@@ -43,7 +43,7 @@ export interface Group {
 
 export interface PostFile {
   id: string;
-  fileType: 'photo' | 'video' | 'audio';
+  fileType: 'photo' | 'video' | 'audio' | 'pdf' | 'html';
   position: number;
   storageKey?: string;
   thumbKey?: string;

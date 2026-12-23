@@ -40,11 +40,14 @@ const EXT_MIME: Record<string, string> = {
   ogg: 'audio/ogg', oga: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac',
   amr: 'audio/amr', wma: 'audio/x-ms-wma', aiff: 'audio/aiff', aif: 'audio/aiff',
   caf: 'audio/x-caf', alac: 'audio/mp4', mka: 'audio/x-matroska',
+
+  // Documents
+  pdf: 'application/pdf', html: 'text/html', htm: 'text/html',
 };
 
-/** Accept string for file pickers covering every supported image, RAW, video, and audio format. */
+/** Accept string for file pickers covering every supported image, RAW, video, audio, PDF, and HTML format. */
 export const ALL_MEDIA_ACCEPT =
-  'image/*,video/*,audio/*,.heic,.heif,.hif,.heics,.heifs,.tif,.tiff,.bmp,.avif,.dng,.cr2,.cr3,.nef,.arw,.orf,.rw2,.raf,.srw,.pef,.psd,.jp2,.j2k,.jxl,.mkv,.avi,.mov,.qt,.wmv,.flv,.f4v,.3gp,.3gpp,.3g2,.mpg,.mpeg,.m2v,.ts,.mts,.m2ts,.ogv,.ogm,.vob,.asf,.hevc,.h265,.mp4v,.mod,.tod,.amr,.wma,.aiff,.aif,.caf,.flac,.opus,.m4a,.m4b,.ogg';
+  'image/*,video/*,audio/*,.heic,.heif,.hif,.heics,.heifs,.tif,.tiff,.bmp,.avif,.dng,.cr2,.cr3,.nef,.arw,.orf,.rw2,.raf,.srw,.pef,.psd,.jp2,.j2k,.jxl,.mkv,.avi,.mov,.qt,.wmv,.flv,.f4v,.3gp,.3gpp,.3g2,.mpg,.mpeg,.m2v,.ts,.mts,.m2ts,.ogv,.ogm,.vob,.asf,.hevc,.h265,.mp4v,.mod,.tod,.amr,.wma,.aiff,.aif,.caf,.flac,.opus,.m4a,.m4b,.ogg,.pdf,.html,.htm,application/pdf,text/html';
 
 /** Image types every modern browser can draw natively. */
 const WEB_SAFE_IMAGES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif']);
@@ -69,8 +72,14 @@ export function guessMime(file: File): string {
 
 export function isMediaFile(file: File): boolean {
   const t = guessMime(file);
-  if (t === 'image/svg+xml' || t.includes('svg')) return false;
-  return t.startsWith('image/') || t.startsWith('video/') || t.startsWith('audio/');
+  if (t === 'image/svg+xml' || t.includes('svg') || t.includes('xhtml')) return false;
+  return (
+    t.startsWith('image/') ||
+    t.startsWith('video/') ||
+    t.startsWith('audio/') ||
+    t === 'application/pdf' ||
+    t === 'text/html'
+  );
 }
 
 /** Returns true when a selected file will be converted on the server (HEIC/TIFF/RAW/MKV/MOV/AVI/AMR…). */

@@ -23,8 +23,13 @@ import {
   resolveServerPort,
   shouldServeStaticDist,
 } from './server/config.ts';
-import { corsMiddleware, securityHeaders, setUntrustedContentHeaders } from './server/security/http.ts';
-import { MIME_BY_EXT, isAllowedMediaName } from './server/security/media.ts';
+import {
+  corsMiddleware,
+  securityHeaders,
+  setContentHeadersForMedia,
+  resolveDownloadDisposition,
+} from './server/security/http.ts';
+import { MIME_BY_EXT, isAllowedMediaName, isDocumentName } from './server/security/media.ts';
 import {
   hasCachedImage,
   isAudioName,
@@ -338,6 +343,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     if (req.query.raw === '1') return false;
     const forceCompat = req.query.compat === '1';
     const nameHint = diskPath || storageKey;
+    if (isDocumentName(nameHint) || isDocumentName(storageKey)) return false;
 
     if (isNonWebVideoName(nameHint) || (forceCompat && isVideoName(nameHint))) {
       return serveVideoAsMp4(storageKey, () => loadStoredSource(storageKey, diskPath), req, res);
@@ -403,7 +409,7 @@ export async function createApp(options: CreateAppOptions = {}) {
             // ignore
           }
           if (diskPath) {
-            setUntrustedContentHeaders(res);
+            setContentHeadersForMedia(res, diskPath);
             if (await maybeServeConverted(key, req, res, diskPath)) return;
           }
         }
@@ -422,8 +428,12 @@ export async function createApp(options: CreateAppOptions = {}) {
         const knownMime = MIME_BY_EXT[path.extname(filePath).toLowerCase()];
         if (knownMime) res.setHeader('Content-Type', knownMime);
         res.setHeader('Cache-Control', 'private, max-age=3600');
-        setUntrustedContentHeaders(res);
-        res.setHeader('Content-Disposition', 'inline');
+        setContentHeadersForMedia(res, filePath);
+        const reqObj = (res as any).req as express.Request | undefined;
+        res.setHeader(
+          'Content-Disposition',
+          reqObj ? resolveDownloadDisposition(reqObj, path.basename(filePath)).header : 'inline'
+        );
       },
     })
   );
@@ -438,7 +448,7 @@ export async function createApp(options: CreateAppOptions = {}) {
       const rawName = String(req.params.fileName || req.query.name || `media_${msgId}.bin`);
       const storageKey = `tgmsg:${msgId}/${rawName}`;
 
-      setUntrustedContentHeaders(res);
+      setContentHeadersForMedia(res, rawName);
 
       // Convert non-web images, videos, and audio on the fly (cached on disk)
       if (await maybeServeConverted(storageKey, req, res)) return;
@@ -471,7 +481,7 @@ export async function createApp(options: CreateAppOptions = {}) {
       const rawName = String(req.params.fileName || req.query.name || 'media.bin');
       const storageKey = `tgparts:${manifestId}/${rawName}`;
 
-      setUntrustedContentHeaders(res);
+      setContentHeadersForMedia(res, rawName);
 
       if (await maybeServeConverted(storageKey, req, res)) return;
 
@@ -509,14 +519,14 @@ export async function createApp(options: CreateAppOptions = {}) {
         return res.status(400).json({ error: 'Missing key parameter' });
       }
 
-      // Uploaded content is never allowed to run as a page
-      setUntrustedContentHeaders(res);
-
       // Normalize key (resolve encoded slashes and strip redundant uploads prefix)
       const cleanKey = normaliseKey(rawKey);
       if (!cleanKey || cleanKey.includes('..')) {
         return res.status(400).json({ error: 'Invalid key' });
       }
+
+      // Apply safe headers based on file type (PDF omits sandbox so built-in viewer works; HTML keeps strict sandbox CSP)
+      setContentHeadersForMedia(res, cleanKey);
 
       // Serve already-cached or clearly non-web formats (HEIC, TIFF, RAW, MKV, AVI, AMR…) or `?compat=1`
       if (await maybeServeConverted(cleanKey, req, res)) return;
@@ -603,7 +613,12 @@ export async function createApp(options: CreateAppOptions = {}) {
           const first = await iterator.next();
           const firstBuf = !first.done && first.value ? (Buffer.isBuffer(first.value) ? first.value : Buffer.from(first.value)) : null;
 
-          if (allowConvert && firstBuf && needsImageConversion(firstBuf, cleanKey, forceCompat)) {
+          if (
+            allowConvert &&
+            firstBuf &&
+            !isDocumentName(cleanKey) &&
+            needsImageConversion(firstBuf, cleanKey, forceCompat)
+          ) {
             const chunks: Buffer[] = [firstBuf];
             for await (const restChunk of { [Symbol.asyncIterator]: () => iterator }) {
               chunks.push(Buffer.isBuffer(restChunk) ? restChunk : Buffer.from(restChunk));
@@ -625,10 +640,12 @@ export async function createApp(options: CreateAppOptions = {}) {
             }
             res.setHeader('Content-Type', streamObj.contentType || 'image/jpeg');
             res.setHeader('Content-Length', String(fullBuf.length));
+            res.setHeader('Content-Disposition', resolveDownloadDisposition(req, path.basename(cleanKey)).header);
             return res.send(fullBuf);
           }
 
-          res.setHeader('Content-Type', streamObj.contentType || 'image/jpeg');
+          res.setHeader('Content-Type', streamObj.contentType || MIME_BY_EXT[path.extname(cleanKey).toLowerCase()] || 'application/octet-stream');
+          res.setHeader('Content-Disposition', resolveDownloadDisposition(req, path.basename(cleanKey)).header);
           if (streamObj.contentLength) {
             res.setHeader('Content-Length', streamObj.contentLength);
           }
@@ -682,7 +699,11 @@ export async function createApp(options: CreateAppOptions = {}) {
             // best-effort disk cache; the response is still sent to the client
           }
 
-          if (req.query.raw !== '1' && needsImageConversion(obj.data, cleanKey, req.query.compat === '1')) {
+          if (
+            req.query.raw !== '1' &&
+            !isDocumentName(cleanKey) &&
+            needsImageConversion(obj.data, cleanKey, req.query.compat === '1')
+          ) {
             if (
               await serveImageAsJpeg(cleanKey, async () => obj.data, req, res, {
                 prefetchedBytes: obj.data,
@@ -694,7 +715,8 @@ export async function createApp(options: CreateAppOptions = {}) {
             }
           }
 
-          res.setHeader('Content-Type', obj.contentType || 'image/jpeg');
+          res.setHeader('Content-Type', obj.contentType || MIME_BY_EXT[path.extname(cleanKey).toLowerCase()] || 'application/octet-stream');
+          res.setHeader('Content-Disposition', resolveDownloadDisposition(req, path.basename(cleanKey)).header);
           res.setHeader('Content-Length', obj.data.length);
           res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
           return res.send(obj.data);

@@ -15,6 +15,7 @@ import path from 'path';
 import { spawn } from 'child_process';
 import type { Request, Response } from 'express';
 import { logger, errMessage } from '../logger.ts';
+import { resolveDownloadDisposition } from '../security/http.ts';
 
 const HEIC_EXT_RE = /\.(heic|heif|hif|heics|heifs)$/i;
 const NON_WEB_IMAGE_EXT_RE = /\.(heic|heif|hif|heics|heifs|tif|tiff|bmp|dng|cr2|cr3|nef|arw|orf|rw2|raf|srw|pef|psd|jp2|j2k|jxl|tga|ppm|pgm|pbm)$/i;
@@ -570,7 +571,7 @@ export function streamFileWithRanges(
   const stat = fs.statSync(filePath);
   res.setHeader('Content-Type', mimeType);
   res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Content-Disposition', 'inline');
+  res.setHeader('Content-Disposition', resolveDownloadDisposition(req, path.basename(filePath)).header);
   res.setHeader('Cache-Control', cacheControl);
 
   const rangeHeader = req.headers.range;

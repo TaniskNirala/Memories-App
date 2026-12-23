@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { ReactionIcon } from './Icons.tsx';
-import { X, Send, Trash2, Edit2, CornerDownRight, Check, ChevronLeft, ChevronRight, Film, Music } from 'lucide-react';
+import { X, Send, Trash2, Edit2, CornerDownRight, Check, ChevronLeft, ChevronRight, Film, Music, FileText, FileCode2 } from 'lucide-react';
 import { FeedItem, CommentItem, GroupMember, PostFile } from '../types/index.ts';
 import { useAuth, apiFetch } from '../context/AuthContext.tsx';
 import { Avatar } from './ui/kit.tsx';
 import { useFeedback } from './ui/Feedback.tsx';
 import { formatCount } from '../lib/format.ts';
 import { isVideoMedia, isAudioMedia, getVideoPosterUrl } from '../utils/videoThumbnail.ts';
+import { isPdfMedia, isHtmlMedia, getMediaNoun } from '../utils/mediaTypes.ts';
 
 interface CommentsDrawerProps {
   isOpen: boolean;
@@ -249,13 +250,7 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
     }
   };
 
-  const activeFileNoun = activeFile
-    ? isVideoMedia(activeFile)
-      ? 'Video'
-      : isAudioMedia(activeFile)
-        ? 'Audio'
-        : 'Photo'
-    : 'Photo';
+  const activeFileNoun = activeFile ? getMediaNoun(activeFile) : 'Photo';
 
   const fileCountsSum = postFiles.reduce((sum, f) => {
     const key = `file:${f.id}`;
@@ -366,6 +361,10 @@ export const CommentsDrawer: React.FC<CommentsDrawerProps> = ({
                   <div className="w-9 h-9 rounded-lg overflow-hidden bg-neutral-900 border border-[var(--border-color)] shrink-0 flex items-center justify-center">
                     {isAudioMedia(activeFile) ? (
                       <Music className="w-4 h-4 text-amber-400" />
+                    ) : isPdfMedia(activeFile) ? (
+                      <FileText className="w-4 h-4 text-rose-300" />
+                    ) : isHtmlMedia(activeFile) ? (
+                      <FileCode2 className="w-4 h-4 text-sky-300" />
                     ) : isVideoMedia(activeFile) && !getVideoPosterUrl(activeFile) ? (
                       <Film className="w-4 h-4 text-amber-400" />
                     ) : (

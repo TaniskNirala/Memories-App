@@ -24,6 +24,8 @@ import {
   Images,
   Play,
   Music,
+  FileText,
+  FileCode2,
 } from 'lucide-react';
 import exifr from 'exifr';
 import { Group } from '../types/index.ts';
@@ -353,12 +355,16 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
     const newFiles: QueuedFile[] = pairedEntries.map(({ file: f, liveVideoFile }) => {
       const serverPreview = needsServerPreview(f);
+      const isDoc =
+        f.type === 'application/pdf' ||
+        f.type === 'text/html' ||
+        /\.(pdf|html|htm)$/i.test(f.name);
       const cachedMeta = loadSavedCompletedMeta(getQueueItemFingerprint({ file: f, liveVideoFile }));
       return {
         id: crypto.randomUUID(),
         file: f,
         liveVideoFile,
-        previewUrl: serverPreview || f.type.startsWith('video/') ? '' : URL.createObjectURL(f),
+        previewUrl: serverPreview || f.type.startsWith('video/') || isDoc ? '' : URL.createObjectURL(f),
         status: cachedMeta ? ('done' as const) : ('pending' as const),
         progress: cachedMeta ? 100 : 0,
         mainStorageKey: cachedMeta?.storageKey,
@@ -1233,6 +1239,18 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                         <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-neutral-800 to-neutral-950 text-amber-400 p-2 text-center gap-1">
                           <Music className="w-6 h-6" />
                           <span className="text-[9px] font-mono text-white/80 line-clamp-1">{item.file.name}</span>
+                        </div>
+                      ) : item.file.type === 'application/pdf' || /\.pdf$/i.test(item.file.name) ? (
+                        <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-rose-950/80 to-neutral-950 text-rose-300 p-2 text-center gap-1">
+                          <FileText className="w-6 h-6" />
+                          <span className="text-[10px] font-mono font-bold text-white">PDF</span>
+                          <span className="text-[8.5px] text-white/75 line-clamp-1">{item.file.name}</span>
+                        </div>
+                      ) : item.file.type === 'text/html' || /\.(html|htm)$/i.test(item.file.name) ? (
+                        <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-sky-950/80 to-neutral-950 text-sky-300 p-2 text-center gap-1">
+                          <FileCode2 className="w-6 h-6" />
+                          <span className="text-[10px] font-mono font-bold text-white">HTML</span>
+                          <span className="text-[8.5px] text-white/75 line-clamp-1">{item.file.name}</span>
                         </div>
                       ) : item.hasImagePreview && item.previewUrl ? (
                         <img

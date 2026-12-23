@@ -1,7 +1,8 @@
 import React from 'react';
 import { FeedItem, SinglePostFeedItem } from '../../types/index.ts';
-import { Sparkles, Images, Play, Maximize2, Grid, Music } from 'lucide-react';
+import { Sparkles, Images, Play, Maximize2, Grid, Music, FileText, FileCode2 } from 'lucide-react';
 import { isVideoMedia, isAudioMedia, getVideoPosterUrl } from '../../utils/videoThumbnail.ts';
+import { isPdfMedia, isHtmlMedia, getMediaDisplayName } from '../../utils/mediaTypes.ts';
 import { isLivePhotoMedia } from '../../utils/livePhoto.ts';
 import { withCompatParam, triggerVideoCompatFallback } from '../../utils/mediaCompat.ts';
 import { TgDeletedBadge } from '../TgDeletedBadge.tsx';
@@ -80,6 +81,36 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
           <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-neutral-800 to-neutral-950 text-amber-400 p-3 text-center gap-1.5">
             <Music className="w-7 h-7" />
             <span className="text-[10px] font-semibold text-white/85 uppercase tracking-wider">Audio Clip</span>
+          </div>
+          {f.tgDeleted && <TgDeletedBadge compact />}
+        </>
+      );
+    }
+
+    if (isPdfMedia(f)) {
+      return (
+        <>
+          <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-rose-950/80 via-neutral-900 to-neutral-950 text-rose-300 p-3 text-center gap-1.5">
+            <FileText className="w-7 h-7" />
+            <span className="text-[10px] font-bold text-white/90 uppercase tracking-wider">PDF Document</span>
+            <span className="text-[9.5px] text-white/60 line-clamp-1 max-w-[90%]">
+              {getMediaDisplayName(f, 'document.pdf')}
+            </span>
+          </div>
+          {f.tgDeleted && <TgDeletedBadge compact />}
+        </>
+      );
+    }
+
+    if (isHtmlMedia(f)) {
+      return (
+        <>
+          <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-sky-950/80 via-neutral-900 to-neutral-950 text-sky-300 p-3 text-center gap-1.5">
+            <FileCode2 className="w-7 h-7" />
+            <span className="text-[10px] font-bold text-white/90 uppercase tracking-wider">HTML Page</span>
+            <span className="text-[9.5px] text-white/60 line-clamp-1 max-w-[90%]">
+              {getMediaDisplayName(f, 'page.html')}
+            </span>
           </div>
           {f.tgDeleted && <TgDeletedBadge compact />}
         </>
@@ -181,6 +212,56 @@ export const PostCollage: React.FC<PostCollageProps> = React.memo(({ item, onOpe
               }
             }}
           />
+          {f.tgDeleted && <TgDeletedBadge position="top-left" />}
+        </div>
+      );
+    }
+
+    if (isPdfMedia(f) || isHtmlMedia(f)) {
+      const pdf = isPdfMedia(f);
+      const displayName = getMediaDisplayName(f, pdf ? 'document.pdf' : 'page.html');
+      return (
+        <div
+          onClick={() => onOpenViewer(item, 0, 'expanded')}
+          className={`relative w-full rounded-xl overflow-hidden cursor-pointer border border-[var(--border-color)] p-3.5 mb-3 flex items-center gap-3 transition group/media ${
+            pdf
+              ? 'bg-gradient-to-br from-rose-950/60 via-neutral-900 to-neutral-950 hover:border-rose-400/50'
+              : 'bg-gradient-to-br from-sky-950/60 via-neutral-900 to-neutral-950 hover:border-sky-400/50'
+          }`}
+        >
+          <div
+            className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 border ${
+              pdf
+                ? 'bg-rose-500/15 border-rose-400/30 text-rose-300'
+                : 'bg-sky-500/15 border-sky-400/30 text-sky-300'
+            }`}
+          >
+            {pdf ? <FileText className="w-5 h-5" /> : <FileCode2 className="w-5 h-5" />}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider shrink-0 ${
+                  pdf ? 'bg-rose-500/20 text-rose-200' : 'bg-sky-500/20 text-sky-200'
+                }`}
+              >
+                {pdf ? 'PDF' : 'HTML'}
+              </span>
+              <span className="text-[13px] font-semibold text-white truncate">
+                {item.caption || displayName}
+              </span>
+            </div>
+            <p className="text-[11px] text-white/65 truncate mt-0.5">
+              {displayName}
+              {!pdf ? ' • Isolated preview' : ' • Read & download'}
+            </p>
+          </div>
+          <span
+            aria-label="Open"
+            className="w-8 h-8 rounded-full bg-white/10 group-hover/media:bg-white/20 text-white flex items-center justify-center shrink-0 transition"
+          >
+            <Maximize2 className="w-3.5 h-3.5 text-amber-400" />
+          </span>
           {f.tgDeleted && <TgDeletedBadge position="top-left" />}
         </div>
       );

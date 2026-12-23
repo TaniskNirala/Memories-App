@@ -5,6 +5,8 @@ import {
   Calendar,
   Check,
   Copy,
+  FileCode2,
+  FileText,
   FolderPlus,
   Images,
   Music,
@@ -17,6 +19,7 @@ import { apiFetch } from '../context/AuthContext.tsx';
 import { Group, PostFile, SinglePostFeedItem } from '../types/index.ts';
 import { Badge, Modal, ModalHeader, SearchBox, Segmented } from './ui/kit.tsx';
 import { isAudioMedia, isVideoMedia, getVideoPosterUrl } from '../utils/videoThumbnail.ts';
+import { isPdfMedia, isHtmlMedia } from '../utils/mediaTypes.ts';
 import { shortDate } from '../lib/format.ts';
 
 export interface TransferTargetPost {
@@ -296,6 +299,16 @@ export const MoveCopyItemModal: React.FC<MoveCopyItemModalProps> = ({
                   {isAudio ? (
                     <div className="flex h-full w-full items-center justify-center bg-[var(--bg-card)] text-[var(--accent-amber)]">
                       <Music className="h-5 w-5" />
+                    </div>
+                  ) : isPdfMedia(file) ? (
+                    <div className="flex h-full w-full flex-col items-center justify-center gap-0.5 bg-rose-950/60 text-rose-300">
+                      <FileText className="h-5 w-5" />
+                      <span className="text-[8.5px] font-bold">PDF</span>
+                    </div>
+                  ) : isHtmlMedia(file) ? (
+                    <div className="flex h-full w-full flex-col items-center justify-center gap-0.5 bg-sky-950/60 text-sky-300">
+                      <FileCode2 className="h-5 w-5" />
+                      <span className="text-[8.5px] font-bold">HTML</span>
                     </div>
                   ) : thumb ? (
                     <img

@@ -1,4 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
+import path from 'path';
+import { isPdfName, isPdfMime } from './media.ts';
 
 const isProd = () => process.env.NODE_ENV === 'production';
 
@@ -38,7 +40,7 @@ export function corsMiddleware(req: Request, res: Response, next: NextFunction) 
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept');
-      res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length, Content-Disposition');
     } else if (req.method === 'OPTIONS') {
       return res.sendStatus(403);
     } else if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -77,6 +79,7 @@ export function securityHeaders(req: Request, res: Response, next: NextFunction)
         "font-src 'self' data: https://fonts.gstatic.com",
         "img-src 'self' data: blob:",
         "media-src 'self' data: blob:",
+        "frame-src 'self' blob:",
         "connect-src 'self'",
         "worker-src 'self' blob:",
         "manifest-src 'self'",
@@ -90,11 +93,72 @@ export function securityHeaders(req: Request, res: Response, next: NextFunction)
   next();
 }
 
-/** Headers for user-uploaded content: it may never execute as a page. */
+/** Headers for user-uploaded content (including HTML): it may never execute scripts in our origin. */
 export function setUntrustedContentHeaders(res: Response) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+}
+
+/**
+ * Headers for user-uploaded PDFs: keep nosniff and same-origin resource policy,
+ * while omitting the CSP `sandbox` directive so built-in browser PDF viewers can render inline.
+ */
+export function setPdfContentHeaders(res: Response) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.removeHeader('Content-Security-Policy');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+}
+
+/** Picks safe response headers based on filename or MIME type. */
+export function setContentHeadersForMedia(res: Response, nameOrMime?: string) {
+  if (nameOrMime && (isPdfName(nameOrMime) || isPdfMime(nameOrMime))) {
+    setPdfContentHeaders(res);
+  } else {
+    setUntrustedContentHeaders(res);
+  }
+}
+
+export function isDownloadRequest(req: Request): boolean {
+  const v = String(req.query?.download || '').trim().toLowerCase();
+  return v === '1' || v === 'true';
+}
+
+export function sanitizeDownloadFileName(raw: string | undefined, fallback = 'download'): string {
+  const base = path.basename(String(raw || '').trim());
+  const cleaned = base
+    .replace(/[\r\n\0"\\<>:|?*]+/g, '')
+    .replace(/[^\x20-\x7E]/g, '_')
+    .trim();
+  const safe = cleaned.replace(/^\.+/, '').slice(0, 150);
+  return safe || fallback;
+}
+
+export function formatContentDisposition(
+  disposition: 'inline' | 'attachment',
+  fileName?: string
+): string {
+  if (!fileName) return disposition;
+  const ascii = sanitizeDownloadFileName(fileName, 'download');
+  const utf8 = encodeURIComponent(path.basename(fileName).replace(/[\r\n\0]+/g, '').slice(0, 150) || ascii);
+  if (disposition === 'attachment') {
+    return `attachment; filename="${ascii}"; filename*=UTF-8''${utf8}`;
+  }
+  return `inline; filename*=UTF-8''${utf8}`;
+}
+
+export function resolveDownloadDisposition(
+  req: Request,
+  fallbackName?: string
+): { disposition: 'inline' | 'attachment'; header: string } {
+  const download = isDownloadRequest(req);
+  const queryName = typeof req.query?.name === 'string' && req.query.name.trim() ? req.query.name.trim() : undefined;
+  const fileName = download ? queryName || fallbackName : fallbackName;
+  const disposition: 'inline' | 'attachment' = download ? 'attachment' : 'inline';
+  return {
+    disposition,
+    header: formatContentDisposition(disposition, fileName),
+  };
 }
 
 export function getAppBaseUrl(req: Request): string {

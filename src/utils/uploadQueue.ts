@@ -11,7 +11,7 @@ export interface UploadedFileMeta {
   storageKey: string;
   thumbKey?: string;
   liveVideoKey?: string;
-  fileType: 'photo' | 'video' | 'audio';
+  fileType: 'photo' | 'video' | 'audio' | 'pdf' | 'html';
   mimeType: string;
   fileSize: number;
   width: number;
@@ -216,12 +216,24 @@ export function markItemsCanceled<T extends UploadQueueItemLike>(
   });
 }
 
-export function inferMediaFileType(mimeType: string, serverFileType?: string): 'photo' | 'video' | 'audio' {
-  if (serverFileType === 'photo' || serverFileType === 'video' || serverFileType === 'audio') {
+export function inferMediaFileType(
+  mimeType: string,
+  serverFileType?: string
+): 'photo' | 'video' | 'audio' | 'pdf' | 'html' {
+  if (
+    serverFileType === 'photo' ||
+    serverFileType === 'video' ||
+    serverFileType === 'audio' ||
+    serverFileType === 'pdf' ||
+    serverFileType === 'html'
+  ) {
     return serverFileType;
   }
-  if (mimeType.startsWith('video/')) return 'video';
-  if (mimeType.startsWith('audio/')) return 'audio';
+  const m = (mimeType || '').split(';')[0].trim().toLowerCase();
+  if (m.startsWith('video/')) return 'video';
+  if (m.startsWith('audio/')) return 'audio';
+  if (m === 'application/pdf') return 'pdf';
+  if (m === 'text/html') return 'html';
   return 'photo';
 }
 

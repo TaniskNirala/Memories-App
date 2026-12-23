@@ -468,22 +468,64 @@ async function runTests() {
       const put = await fetch(`${baseUrl}/api/storage/upload?key=${encodeURIComponent(key)}&token=${forged}&expires=${expires}`, { method: 'PUT', body: 'x' });
       if (put.status !== 403) throw new Error(`forged upload token returned ${put.status}`);
 
-      // Non-media extensions can never be signed
+      // Dangerous active/executable extensions can never be signed
       const { LocalDiskStorageAdapter } = await import('../server/storage/local.ts');
-      let threw = false;
-      try {
-        await new LocalDiskStorageAdapter().getSignedUploadUrl('posts/u-maya/evil.html', 'text/html');
-      } catch {
-        threw = true;
+      for (const badKey of ['posts/u-maya/evil.svg', 'posts/u-maya/evil.php', 'posts/u-maya/evil.xhtml']) {
+        let threw = false;
+        try {
+          await new LocalDiskStorageAdapter().getSignedUploadUrl(badKey, 'application/octet-stream');
+        } catch {
+          threw = true;
+        }
+        if (!threw) throw new Error(`${badKey} could be signed for upload`);
       }
-      if (!threw) throw new Error('html key could be signed for upload');
 
-      // Multipart upload of an HTML file is refused
+      // Multipart upload of an SVG or PHP file is refused
       const mayaToken = await loginUser(baseUrl, 'maya', 'secret123');
-      const form = new FormData();
-      form.append('file', new Blob(['<script>alert(1)</script>'], { type: 'text/html' }), 'evil.html');
-      const up = await fetch(`${baseUrl}/api/posts/upload-file`, { method: 'POST', headers: { Authorization: `Bearer ${mayaToken}` }, body: form });
-      if (up.status !== 400) throw new Error(`html upload returned ${up.status}`);
+      const svgForm = new FormData();
+      svgForm.append('file', new Blob(['<svg onload="alert(1)"></svg>'], { type: 'image/svg+xml' }), 'evil.svg');
+      const svgUp = await fetch(`${baseUrl}/api/posts/upload-file`, { method: 'POST', headers: { Authorization: `Bearer ${mayaToken}` }, body: svgForm });
+      if (svgUp.status !== 400) throw new Error(`svg upload returned ${svgUp.status}`);
+
+      // HTML upload succeeds and is served strictly sandboxed with nosniff
+      const htmlForm = new FormData();
+      htmlForm.append('file', new Blob(['<h1>Hello</h1><script>window.__xss=1</script>'], { type: 'text/html' }), 'note.html');
+      const htmlUp = await fetch(`${baseUrl}/api/posts/upload-file`, { method: 'POST', headers: { Authorization: `Bearer ${mayaToken}` }, body: htmlForm });
+      if (htmlUp.status !== 200) throw new Error(`html upload returned ${htmlUp.status}`);
+      const htmlData: any = await htmlUp.json();
+      if (htmlData.fileType !== 'html') throw new Error(`expected fileType=html, got ${htmlData.fileType}`);
+      const htmlRes = await fetch(`${baseUrl}/api/storage/view?key=${encodeURIComponent(htmlData.storageKey)}`, {
+        headers: { Authorization: `Bearer ${mayaToken}` },
+      });
+      const htmlCsp = htmlRes.headers.get('content-security-policy') || '';
+      if (!htmlCsp.includes('sandbox')) throw new Error(`html missing sandbox CSP: ${htmlCsp}`);
+      if (htmlRes.headers.get('x-content-type-options') !== 'nosniff') throw new Error('html missing nosniff');
+
+      // PDF upload succeeds and is served as application/pdf without sandbox CSP + supports ?download=1
+      const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n', 'utf8');
+      const pdfForm = new FormData();
+      pdfForm.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'sample.pdf');
+      const pdfUp = await fetch(`${baseUrl}/api/posts/upload-file`, { method: 'POST', headers: { Authorization: `Bearer ${mayaToken}` }, body: pdfForm });
+      if (pdfUp.status !== 200) throw new Error(`pdf upload returned ${pdfUp.status}`);
+      const pdfData: any = await pdfUp.json();
+      if (pdfData.fileType !== 'pdf') throw new Error(`expected fileType=pdf, got ${pdfData.fileType}`);
+      const pdfRes = await fetch(`${baseUrl}/api/storage/view?key=${encodeURIComponent(pdfData.storageKey)}`, {
+        headers: { Authorization: `Bearer ${mayaToken}` },
+      });
+      if (!(pdfRes.headers.get('content-type') || '').includes('application/pdf')) {
+        throw new Error(`pdf wrong content-type: ${pdfRes.headers.get('content-type')}`);
+      }
+      if ((pdfRes.headers.get('content-security-policy') || '').includes('sandbox')) {
+        throw new Error('pdf should not include sandbox CSP so browser PDF viewer can render');
+      }
+      const dlRes = await fetch(
+        `${baseUrl}/api/storage/view?key=${encodeURIComponent(pdfData.storageKey)}&download=1&name=${encodeURIComponent('My Doc.pdf')}`,
+        { headers: { Authorization: `Bearer ${mayaToken}` } }
+      );
+      const disp = dlRes.headers.get('content-disposition') || '';
+      if (!disp.startsWith('attachment;') || !disp.includes('My Doc.pdf')) {
+        throw new Error(`unexpected download Content-Disposition: ${disp}`);
+      }
       results.push({ name: 'Upload hardening', passed: true });
     } catch (err: any) {
       results.push({ name: 'Upload hardening', passed: false, error: err.message });

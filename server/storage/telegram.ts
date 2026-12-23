@@ -18,6 +18,8 @@ import {
   parseTelegramServerUrl,
 } from './telegram-mtproto.ts';
 import { needsImageConversion, readFileHeader, serveImageAsJpeg } from '../media/heic.ts';
+import { resolveDownloadDisposition } from '../security/http.ts';
+import { isDocumentName } from '../security/media.ts';
 import { resolveMaxUploadLimit } from '../limits.ts';
 import {
   SplitManifestStore,
@@ -1053,7 +1055,7 @@ export class TelegramStorageAdapter implements StorageAdapter {
     const mimeType = resolveMimeType(null, fileName);
 
     res.setHeader('Content-Type', mimeType);
-    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(sanitizeFileName(fileName))}`);
+    res.setHeader('Content-Disposition', resolveDownloadDisposition(req, sanitizeFileName(fileName)).header);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.setHeader('Accept-Ranges', 'bytes');
 
@@ -1127,7 +1129,7 @@ export class TelegramStorageAdapter implements StorageAdapter {
 
     res.status(resolution.status);
     res.setHeader('Content-Type', mimeType);
-    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(sanitizeFileName(effectiveName))}`);
+    res.setHeader('Content-Disposition', resolveDownloadDisposition(req, sanitizeFileName(effectiveName)).header);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.setHeader('Accept-Ranges', 'bytes');
     if (resolution.status === 206) {
@@ -1384,7 +1386,7 @@ export class TelegramStorageAdapter implements StorageAdapter {
     if (req.method === 'HEAD' || !fileRes.body) {
       res.status(fileRes.status);
       res.setHeader('Content-Type', contentType);
-      res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(parsed.fileName)}`);
+      res.setHeader('Content-Disposition', resolveDownloadDisposition(req, parsed.fileName).header);
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       res.setHeader('Accept-Ranges', fileRes.headers.get('accept-ranges') || 'bytes');
       if (contentLengthHeader) res.setHeader('Content-Length', contentLengthHeader);
@@ -1422,6 +1424,7 @@ export class TelegramStorageAdapter implements StorageAdapter {
     if (
       allowConvert &&
       firstBuf &&
+      !isDocumentName(parsed.fileName) &&
       fileRes.status === 200 &&
       !req.headers.range &&
       (!contentLength || contentLength <= LOCAL_CACHE_MAX_SIZE) &&
@@ -1455,14 +1458,14 @@ export class TelegramStorageAdapter implements StorageAdapter {
       res.status(200);
       res.setHeader('Content-Type', contentType);
       res.setHeader('Content-Length', String(fullBuf.length));
-      res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(parsed.fileName)}`);
+      res.setHeader('Content-Disposition', resolveDownloadDisposition(req, parsed.fileName).header);
       res.end(fullBuf);
       return true;
     }
 
     res.status(fileRes.status);
     res.setHeader('Content-Type', contentType);
-    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(parsed.fileName)}`);
+    res.setHeader('Content-Disposition', resolveDownloadDisposition(req, parsed.fileName).header);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.setHeader('Accept-Ranges', fileRes.headers.get('accept-ranges') || 'bytes');
     if (contentLengthHeader) res.setHeader('Content-Length', contentLengthHeader);

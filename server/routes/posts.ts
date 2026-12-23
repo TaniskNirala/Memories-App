@@ -5,6 +5,12 @@ import {
   isAllowedMediaName,
   isAllowedImageUploadMime,
   isDangerousExtension,
+  isDocumentMime,
+  isDocumentName,
+  isPdfMime,
+  isPdfName,
+  isHtmlMime,
+  isHtmlName,
   mimeFromName,
   normalizeMimeType,
 } from '../security/media.ts';
@@ -69,7 +75,7 @@ const diskStorage = multer.diskStorage({
 const upload = multer({
   storage: diskStorage,
   limits: { fileSize: 10 * GB, files: 2 }, // actual active per-file cap enforced via storage capabilities
-  // Only photos, videos and audio. HTML, SVG, scripts and other active content are refused.
+  // Photos, videos, audio, PDFs, and HTML files. SVG, XHTML, scripts and executables are refused.
   fileFilter: (_req, file, cb) => {
     const rawMime = normalizeMimeType(file.mimetype);
     if (isDangerousExtension(file.originalname || '', rawMime)) {
@@ -120,36 +126,46 @@ async function finalizeUploadedMediaFile(params: {
   const { userId, mainFile, thumbFile, widthHint, heightHint, onConvertingProgress, onCloudProgress } = params;
   const caps = getStorageCapabilities();
 
+  const isDocFile = isDocumentMime(mainFile.mimetype) || isDocumentName(mainFile.originalname || mainFile.filename);
+
   // Detect & extract embedded Android/Samsung Motion Photo video before image transcoding
   let extractedLiveVideoFile: UploadedFile | undefined;
-  try {
-    const extracted = await extractMotionPhotoFromFile(mainFile, path.dirname(mainFile.path));
-    if (extracted) {
-      extractedLiveVideoFile = extracted.videoFile;
-      onConvertingProgress?.(20, 'Extracting Live Photo motion clip…');
-      await makeWebCompatible(extractedLiveVideoFile, {
-        onProgress: (pct) => onConvertingProgress?.(Math.min(75, Math.round(20 + pct * 0.55)), 'Optimizing Live Photo motion clip…'),
-      });
-    }
-  } catch (liveErr) {
-    logger.warn('Live Photo motion extraction skipped:', errMessage(liveErr));
-    if (extractedLiveVideoFile?.path) {
-      fs.unlink(extractedLiveVideoFile.path, () => {});
-      extractedLiveVideoFile = undefined;
+  if (!isDocFile && !mainFile.mimetype.startsWith('video/') && !mainFile.mimetype.startsWith('audio/')) {
+    try {
+      const extracted = await extractMotionPhotoFromFile(mainFile, path.dirname(mainFile.path));
+      if (extracted) {
+        extractedLiveVideoFile = extracted.videoFile;
+        onConvertingProgress?.(20, 'Extracting Live Photo motion clip…');
+        await makeWebCompatible(extractedLiveVideoFile, {
+          onProgress: (pct) => onConvertingProgress?.(Math.min(75, Math.round(20 + pct * 0.55)), 'Optimizing Live Photo motion clip…'),
+        });
+      }
+    } catch (liveErr) {
+      logger.warn('Live Photo motion extraction skipped:', errMessage(liveErr));
+      if (extractedLiveVideoFile?.path) {
+        fs.unlink(extractedLiveVideoFile.path, () => {});
+        extractedLiveVideoFile = undefined;
+      }
     }
   }
 
-  const compatInfo = await makeWebCompatible(mainFile, {
-    onProgress: onConvertingProgress,
-  });
+  const compatInfo = isDocFile
+    ? { converted: false }
+    : await makeWebCompatible(mainFile, {
+        onProgress: onConvertingProgress,
+      });
 
-  let activeThumbFile: UploadedFile | undefined = thumbFile;
+  let activeThumbFile: UploadedFile | undefined = isDocFile ? undefined : thumbFile;
+  if (isDocFile && thumbFile?.path) {
+    fs.unlink(thumbFile.path, () => {});
+  }
   if (activeThumbFile) {
     await makeWebCompatible(activeThumbFile);
   }
 
   // Generate a real JPEG thumbnail on the server whenever the browser couldn't decode the file
   if (
+    !isDocFile &&
     !activeThumbFile &&
     (mainFile.mimetype.startsWith('video/') ||
       (mainFile.mimetype.startsWith('image/') && (compatInfo.converted || mainFile.size >= 250 * 1024)))
@@ -262,14 +278,18 @@ async function finalizeUploadedMediaFile(params: {
     }
   }
 
-  const fileType = mainFile.mimetype.startsWith('video')
+  const fileType: UploadSessionResult['fileType'] = mainFile.mimetype.startsWith('video')
     ? 'video'
     : mainFile.mimetype.startsWith('audio')
-    ? 'audio'
-    : 'photo';
+      ? 'audio'
+      : isPdfMime(mainFile.mimetype) || isPdfName(mainFile.originalname || mainFile.filename)
+        ? 'pdf'
+        : isHtmlMime(mainFile.mimetype) || isHtmlName(mainFile.originalname || mainFile.filename)
+          ? 'html'
+          : 'photo';
 
-  const width = compatInfo.width || widthHint || 1200;
-  const height = compatInfo.height || heightHint || 800;
+  const width = compatInfo.width || widthHint || (isDocFile ? 800 : 1200);
+  const height = compatInfo.height || heightHint || (isDocFile ? 1000 : 800);
 
   return {
     success: true,
@@ -335,14 +355,14 @@ postsRouter.post('/upload-sessions', (req: AuthenticatedRequest, res) => {
 
     let resolvedMime = normalizeMimeType(mimeType);
     if (isDangerousExtension(cleanName, resolvedMime)) {
-      return res.status(415).json({ error: 'File type not allowed. Only photos, videos and audio are supported.' });
+      return res.status(415).json({ error: 'File type not allowed. Only photos, videos, audio, PDFs, and HTML files are supported.' });
     }
     const byExt = mimeFromName(cleanName);
     if (byExt && (!resolvedMime || resolvedMime === 'application/octet-stream' || !isAllowedUploadMime(resolvedMime))) {
       resolvedMime = byExt;
     }
     if (!isAllowedUploadMime(resolvedMime)) {
-      return res.status(415).json({ error: 'File type not allowed. Only photos, videos and audio are supported.' });
+      return res.status(415).json({ error: 'File type not allowed. Only photos, videos, audio, PDFs, and HTML files are supported.' });
     }
 
     const caps = getStorageCapabilities();
@@ -688,7 +708,7 @@ postsRouter.post(
     try {
       if (!mainFile) {
         if (thumbFile) fs.unlink(thumbFile.path, () => {});
-        return res.status(400).json({ error: 'No valid file received. Only photos, videos and audio are allowed.' });
+        return res.status(400).json({ error: 'No valid file received. Only photos, videos, audio, PDFs, and HTML files are allowed.' });
       }
 
       if (!checkUserStorageQuota(req.user!.id, mainFile.size)) {

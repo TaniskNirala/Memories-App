@@ -6,6 +6,7 @@ import { StringSession } from 'telegram/sessions/index.js';
 import { CustomFile } from 'telegram/client/uploads.js';
 import bigInt from 'big-integer';
 import { MIME_BY_EXT as SHARED_MIME_BY_EXT } from '../security/media.ts';
+import { resolveDownloadDisposition } from '../security/http.ts';
 import { telegramFetch } from './telegram-http.ts';
 
 const DOC_TTL_MS = 20 * 60 * 1000;
@@ -550,7 +551,7 @@ export class TelegramMtprotoClient {
     const mimeType = resolveMimeType(doc.mimeType, fileName);
 
     res.setHeader('Content-Type', mimeType);
-    res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(sanitizeFileName(fileName))}`);
+    res.setHeader('Content-Disposition', resolveDownloadDisposition(req, sanitizeFileName(fileName)).header);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.setHeader('Accept-Ranges', 'bytes');
 

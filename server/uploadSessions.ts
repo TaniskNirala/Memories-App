@@ -38,7 +38,7 @@ export interface UploadSessionResult {
   storageKey: string;
   thumbKey: string;
   liveVideoKey?: string;
-  fileType: 'photo' | 'video' | 'audio';
+  fileType: 'photo' | 'video' | 'audio' | 'pdf' | 'html';
   mimeType: string;
   fileSize: number;
   width: number;

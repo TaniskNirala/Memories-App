@@ -163,7 +163,16 @@ export async function syncStorageToDatabase(): Promise<{ recovered: number; tota
       const thumbKey = hasThumb ? thumbCandidate : key;
 
       const isVideo = /\.(mp4|mov|webm|avi)$/i.test(key);
-      const fileType = isVideo ? 'video' : 'photo';
+      const isPdf = /\.pdf$/i.test(key);
+      const isHtml = /\.(html|htm)$/i.test(key);
+      const fileType = isVideo ? 'video' : isPdf ? 'pdf' : isHtml ? 'html' : 'photo';
+      const mimeType = isVideo
+        ? 'video/mp4'
+        : isPdf
+          ? 'application/pdf'
+          : isHtml
+            ? 'text/html'
+            : 'image/jpeg';
       const caption = extractCaptionFromStorageKey(key);
 
       run(
@@ -175,7 +184,7 @@ export async function syncStorageToDatabase(): Promise<{ recovered: number; tota
       run(
         `INSERT INTO post_files (id, post_id, storage_key, file_type, position, thumb_key, file_size, mime_type, width, height)
          VALUES (?, ?, ?, ?, 0, ?, 0, ?, 1200, 800)`,
-        [fileId, postId, key, fileType, thumbKey, isVideo ? 'video/mp4' : 'image/jpeg']
+        [fileId, postId, key, fileType, thumbKey, mimeType]
       );
 
       if (everyoneGroup) {

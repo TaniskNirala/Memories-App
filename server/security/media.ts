@@ -91,6 +91,11 @@ export const MIME_BY_EXT: Record<string, string> = {
   '.caf': 'audio/x-caf',
   '.alac': 'audio/mp4',
   '.mka': 'audio/x-matroska',
+
+  // Documents (HTML is always served under a strict sandbox CSP and previewed inside sandbox="")
+  '.pdf': 'application/pdf',
+  '.html': 'text/html',
+  '.htm': 'text/html',
 };
 
 const EXT_BY_MIME: Record<string, string> = {
@@ -128,17 +133,19 @@ const EXT_BY_MIME: Record<string, string> = {
   'audio/ogg': '.ogg',
   'audio/flac': '.flac',
   'audio/amr': '.amr',
+  'application/pdf': '.pdf',
+  'text/html': '.html',
 };
 
 /** Active / executable extensions that are ALWAYS rejected even if paired with a spoofed media MIME type. */
 const DANGEROUS_EXTENSIONS = new Set([
-  '.html', '.htm', '.xhtml', '.shtml', '.svg', '.svgz', '.xml', '.xsl', '.xslt',
+  '.xhtml', '.shtml', '.svg', '.svgz', '.xml', '.xsl', '.xslt',
   '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.css', '.wasm',
   '.php', '.phtml', '.jsp', '.asp', '.aspx', '.cgi', '.pl', '.py', '.rb', '.sh', '.bash',
   '.exe', '.dll', '.bat', '.cmd', '.com', '.msi', '.scr', '.vbs', '.ps1', '.jar', '.swf',
 ]);
 
-/** Only these extensions may be uploaded or served from the uploads area. No html/svg/js. */
+/** Only these extensions may be uploaded or served from the uploads area. No svg/xhtml/js/executables. */
 export const ALLOWED_MEDIA_EXTENSIONS = new Set(Object.keys(MIME_BY_EXT));
 
 /** Strips optional MIME parameters (e.g. `video/mp4; codecs="avc1"` -> `video/mp4`). */
@@ -157,6 +164,33 @@ export function isDangerousExtension(name: string, mime?: string): boolean {
   // MPEG-TS camera videos use `.ts`; allow `.ts` when it's a video MIME or allow-listed media
   if (ext === '.ts' && (!mime || normalizeMimeType(mime).startsWith('video/'))) return false;
   return DANGEROUS_EXTENSIONS.has(ext);
+}
+
+export function isPdfMime(mime: string | undefined): boolean {
+  return normalizeMimeType(mime) === 'application/pdf';
+}
+
+export function isHtmlMime(mime: string | undefined): boolean {
+  return normalizeMimeType(mime) === 'text/html';
+}
+
+export function isDocumentMime(mime: string | undefined): boolean {
+  return isPdfMime(mime) || isHtmlMime(mime);
+}
+
+export function isPdfName(name: string | undefined): boolean {
+  const clean = String(name || '').split('?')[0].split('#')[0];
+  return path.extname(clean).toLowerCase() === '.pdf';
+}
+
+export function isHtmlName(name: string | undefined): boolean {
+  const clean = String(name || '').split('?')[0].split('#')[0];
+  const ext = path.extname(clean).toLowerCase();
+  return ext === '.html' || ext === '.htm';
+}
+
+export function isDocumentName(name: string | undefined): boolean {
+  return isPdfName(name) || isHtmlName(name);
 }
 
 /** Maps a normalized MIME type to an allow-listed media extension. */
@@ -197,8 +231,8 @@ export function mimeFromName(name: string | undefined): string | undefined {
 
 export function isAllowedUploadMime(mime: string | undefined): boolean {
   const m = normalizeMimeType(mime);
-  if (m === 'image/svg+xml' || m.includes('svg') || m.includes('html') || m.includes('javascript')) return false;
-  return m.startsWith('image/') || m.startsWith('video/') || m.startsWith('audio/');
+  if (m === 'image/svg+xml' || m.includes('svg') || m.includes('javascript') || m.includes('xhtml')) return false;
+  return m.startsWith('image/') || m.startsWith('video/') || m.startsWith('audio/') || m === 'application/pdf' || m === 'text/html';
 }
 
 export function isAllowedImageUploadMime(mime: string | undefined): boolean {

@@ -21,6 +21,8 @@ import {
   Check,
   Play,
   Music,
+  FileText,
+  FileCode2,
 } from 'lucide-react';
 import exifr from 'exifr';
 import { apiFetch } from '../context/AuthContext.tsx';
@@ -190,7 +192,12 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
   const processIncomingFiles = async (files: File[]) => {
     // Fix missing MIME types and convert HEIC/HEIF/TIFF to JPEG where natively supported
     const media = (await normalizeMediaFiles(files)).filter(
-      (f) => f.type.startsWith('image/') || f.type.startsWith('video/') || f.type.startsWith('audio/')
+      (f) =>
+        f.type.startsWith('image/') ||
+        f.type.startsWith('video/') ||
+        f.type.startsWith('audio/') ||
+        f.type === 'application/pdf' ||
+        f.type === 'text/html'
     );
     if (media.length === 0) return;
 
@@ -210,12 +217,16 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
 
     const newItems: QueuedItem[] = pairedEntries.map(({ file: f, liveVideoFile }) => {
       const serverPreview = needsServerPreview(f);
+      const isDoc =
+        f.type === 'application/pdf' ||
+        f.type === 'text/html' ||
+        /\.(pdf|html|htm)$/i.test(f.name);
       const cachedMeta = loadSavedCompletedMeta(getAlbumItemFingerprint({ file: f, liveVideoFile }));
       return {
         id: crypto.randomUUID(),
         file: f,
         liveVideoFile,
-        previewUrl: serverPreview || f.type.startsWith('video/') ? '' : URL.createObjectURL(f),
+        previewUrl: serverPreview || f.type.startsWith('video/') || isDoc ? '' : URL.createObjectURL(f),
         status: cachedMeta ? ('done' as const) : ('pending' as const),
         progress: cachedMeta ? 100 : 0,
         uploadedMeta: cachedMeta || undefined,
@@ -941,6 +952,16 @@ export const AddPhotosToAlbumModal: React.FC<AddPhotosToAlbumModalProps> = ({
                           <div className="w-full h-full flex flex-col items-center justify-center bg-neutral-900 text-amber-400 p-1.5 text-center gap-1">
                             <Music className="w-5 h-5" />
                             <span className="text-[8.5px] font-mono text-white/80 line-clamp-1">{item.file.name}</span>
+                          </div>
+                        ) : item.file.type === 'application/pdf' || /\.pdf$/i.test(item.file.name) ? (
+                          <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-rose-950/80 to-neutral-950 text-rose-300 p-1.5 text-center gap-1">
+                            <FileText className="w-5 h-5" />
+                            <span className="text-[9px] font-mono font-bold text-white">PDF</span>
+                          </div>
+                        ) : item.file.type === 'text/html' || /\.(html|htm)$/i.test(item.file.name) ? (
+                          <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-sky-950/80 to-neutral-950 text-sky-300 p-1.5 text-center gap-1">
+                            <FileCode2 className="w-5 h-5" />
+                            <span className="text-[9px] font-mono font-bold text-white">HTML</span>
                           </div>
                         ) : item.hasImagePreview && item.previewUrl ? (
                           <img

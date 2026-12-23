@@ -1,10 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { X, Calendar, MapPin, Users, Plus, Check, CheckCircle2, Trash2, Eye, EyeOff, Sparkles, Shield, AlertTriangle, Play, Music } from 'lucide-react';
+import { X, Calendar, MapPin, Users, Plus, Check, CheckCircle2, Trash2, Eye, EyeOff, Sparkles, Shield, AlertTriangle, Play, Music, FileText, FileCode2 } from 'lucide-react';
 import { EventAttendee, EventNote, Group, FeedItem } from '../types/index.ts';
 import { useAuth, apiFetch } from '../context/AuthContext.tsx';
 import { AddPhotosToAlbumModal } from './AddPhotosToAlbumModal.tsx';
 import { ViewingPermissionsModal } from './ViewingPermissionsModal.tsx';
 import { isVideoMedia, isAudioMedia, getVideoPosterUrl } from '../utils/videoThumbnail.ts';
+import { isPdfMedia, isHtmlMedia } from '../utils/mediaTypes.ts';
 import { isLivePhotoMedia } from '../utils/livePhoto.ts';
 import { withCompatParam, triggerVideoCompatFallback } from '../utils/mediaCompat.ts';
 import { TgDeletedBadge } from './TgDeletedBadge.tsx';
@@ -563,6 +564,16 @@ export const CollectionDetailModal: React.FC<CollectionDetailModalProps> = ({
                     <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-neutral-800 to-neutral-950 text-amber-400 p-2 text-center gap-1">
                       <Music className="w-6 h-6" />
                       <span className="text-[9px] font-semibold text-white/80 uppercase tracking-wider">Audio</span>
+                    </div>
+                  ) : isPdfMedia(item) ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-rose-950/80 to-neutral-950 text-rose-300 p-2 text-center gap-1">
+                      <FileText className="w-6 h-6" />
+                      <span className="text-[9px] font-semibold text-white/85 uppercase tracking-wider">PDF</span>
+                    </div>
+                  ) : isHtmlMedia(item) ? (
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-sky-950/80 to-neutral-950 text-sky-300 p-2 text-center gap-1">
+                      <FileCode2 className="w-6 h-6" />
+                      <span className="text-[9px] font-semibold text-white/85 uppercase tracking-wider">HTML</span>
                     </div>
                   ) : isVideoMedia(item) ? (
                     <>

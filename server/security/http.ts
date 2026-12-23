@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import path from 'path';
-import { isPdfName, isPdfMime } from './media.ts';
+import { isPdfName, isPdfMime, isHtmlName, isHtmlMime } from './media.ts';
 
 const isProd = () => process.env.NODE_ENV === 'production';
 
@@ -110,10 +110,50 @@ export function setPdfContentHeaders(res: Response) {
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
 }
 
+/**
+ * Headers for interactive previews of user-uploaded HTML sites (`?sandbox=1`).
+ * Runs inside a unique opaque (`null`) origin via CSP `sandbox` WITHOUT `allow-same-origin`
+ * or `allow-top-navigation`, so scripts/forms/UI work while staying completely isolated from
+ * Nest's cookies, session, API, storage, and parent DOM (even in production or a new tab).
+ */
+export function setInteractiveHtmlContentHeaders(res: Response) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader(
+    'Content-Security-Policy',
+    [
+      'sandbox allow-scripts allow-forms allow-modals allow-popups',
+      "default-src data: blob: https: 'unsafe-inline' 'unsafe-eval'",
+      'img-src data: blob: https: http:',
+      'font-src data: blob: https:',
+      "style-src data: blob: https: 'unsafe-inline'",
+      "script-src data: blob: https: 'unsafe-inline' 'unsafe-eval'",
+      'media-src data: blob: https:',
+      'connect-src https: wss:',
+      "object-src 'none'",
+      "base-uri 'none'",
+      "form-action 'none'",
+      "frame-ancestors 'self'",
+    ].join('; ')
+  );
+}
+
+/** True when requesting an HTML file for isolated interactive preview (never for downloads). */
+export function isInteractiveHtmlRequest(req: Request): boolean {
+  const v = String(req.query?.sandbox || '').trim().toLowerCase();
+  return (v === '1' || v === 'true') && !isDownloadRequest(req);
+}
+
 /** Picks safe response headers based on filename or MIME type. */
-export function setContentHeadersForMedia(res: Response, nameOrMime?: string) {
+export function setContentHeadersForMedia(
+  res: Response,
+  nameOrMime?: string,
+  options?: { interactiveHtml?: boolean }
+) {
   if (nameOrMime && (isPdfName(nameOrMime) || isPdfMime(nameOrMime))) {
     setPdfContentHeaders(res);
+  } else if (options?.interactiveHtml && nameOrMime && (isHtmlName(nameOrMime) || isHtmlMime(nameOrMime))) {
+    setInteractiveHtmlContentHeaders(res);
   } else {
     setUntrustedContentHeaders(res);
   }

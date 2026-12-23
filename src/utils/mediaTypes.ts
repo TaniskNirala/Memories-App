@@ -154,6 +154,24 @@ export function withDownloadParam(url: string, fileName?: string, origin = 'http
   }
 }
 
+/**
+ * Appends `sandbox=1` so the server responds with an isolated interactive sandbox CSP
+ * (`sandbox allow-scripts ...` without `allow-same-origin` or `allow-top-navigation`).
+ */
+export function withSandboxPreviewParam(url: string, origin = 'http://localhost'): string {
+  if (!url || url.startsWith('blob:') || url.startsWith('data:')) return url;
+  const isRelative = !/^https?:\/\//i.test(url);
+  try {
+    const parsed = new URL(url, origin);
+    parsed.searchParams.delete('download');
+    parsed.searchParams.set('sandbox', '1');
+    return isRelative ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.toString();
+  } catch {
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}sandbox=1`;
+  }
+}
+
 export function isSameOriginMediaUrl(url: string): boolean {
   if (!url) return false;
   if (url.startsWith('/')) return true;

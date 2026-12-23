@@ -498,8 +498,37 @@ async function runTests() {
         headers: { Authorization: `Bearer ${mayaToken}` },
       });
       const htmlCsp = htmlRes.headers.get('content-security-policy') || '';
-      if (!htmlCsp.includes('sandbox')) throw new Error(`html missing sandbox CSP: ${htmlCsp}`);
+      if (!htmlCsp.includes('sandbox') || htmlCsp.includes('allow-scripts')) {
+        throw new Error(`plain html should be strictly sandboxed without scripts: ${htmlCsp}`);
+      }
       if (htmlRes.headers.get('x-content-type-options') !== 'nosniff') throw new Error('html missing nosniff');
+
+      // Interactive HTML preview (`?sandbox=1`) allows isolated scripts without same-origin/top-navigation escape
+      const htmlSandboxRes = await fetch(`${baseUrl}/api/storage/view?key=${encodeURIComponent(htmlData.storageKey)}&sandbox=1`, {
+        headers: { Authorization: `Bearer ${mayaToken}` },
+      });
+      const htmlSandboxCsp = htmlSandboxRes.headers.get('content-security-policy') || '';
+      if (!htmlSandboxCsp.includes('sandbox allow-scripts')) {
+        throw new Error(`sandbox=1 html missing sandbox allow-scripts CSP: ${htmlSandboxCsp}`);
+      }
+      if (htmlSandboxCsp.includes('allow-same-origin') || htmlSandboxCsp.includes('allow-top-navigation')) {
+        throw new Error(`sandbox=1 html CSP must not allow same-origin or top-navigation: ${htmlSandboxCsp}`);
+      }
+      if (htmlSandboxRes.headers.get('x-content-type-options') !== 'nosniff') {
+        throw new Error('sandbox=1 html missing nosniff');
+      }
+
+      // Download always overrides sandbox=1 so attachments keep strict non-script CSP
+      const htmlDlRes = await fetch(`${baseUrl}/api/storage/view?key=${encodeURIComponent(htmlData.storageKey)}&sandbox=1&download=1`, {
+        headers: { Authorization: `Bearer ${mayaToken}` },
+      });
+      const htmlDlCsp = htmlDlRes.headers.get('content-security-policy') || '';
+      if (htmlDlCsp.includes('allow-scripts')) {
+        throw new Error(`download=1 html must not include allow-scripts: ${htmlDlCsp}`);
+      }
+      if (!(htmlDlRes.headers.get('content-disposition') || '').startsWith('attachment;')) {
+        throw new Error('download=1 html missing attachment disposition');
+      }
 
       // PDF upload succeeds and is served as application/pdf without sandbox CSP + supports ?download=1
       const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n', 'utf8');

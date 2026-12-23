@@ -54,6 +54,7 @@ import {
   isDocumentMedia,
   getMediaNoun,
   getMediaDisplayName,
+  withSandboxPreviewParam,
 } from '../utils/mediaTypes.ts';
 import { copyMediaToClipboard, downloadMediaFile } from '../utils/mediaActions.ts';
 import { isLivePhotoMedia } from '../utils/livePhoto.ts';
@@ -128,6 +129,13 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
     content: string | null;
     error: string | null;
   }>({ key: '', loading: false, content: null, error: null });
+  const [pdfPreviewState, setPdfPreviewState] = useState<{
+    key: string;
+    loading: boolean;
+    blobUrl: string | null;
+    fallbackDirect: boolean;
+    error: string | null;
+  }>({ key: '', loading: false, blobUrl: null, fallbackDirect: false, error: null });
 
   useEffect(() => {
     apiFetch('/api/config')
@@ -242,6 +250,96 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
       });
     return () => {
       cancelled = true;
+    };
+  }, [isOpen, isExpandedView, activeFileIdForEffect]);
+
+  // Fetch PDF via XHR/fetch into a blob URL so stale service workers cannot hijack the iframe with index.html
+  useEffect(() => {
+    if (!isOpen || !isExpandedView || !activeFileForEffect || !isPdfMedia(activeFileForEffect)) {
+      return;
+    }
+    const url = activeFileForEffect.viewUrl;
+    if (!url) {
+      setPdfPreviewState({
+        key: activeFileIdForEffect,
+        loading: false,
+        blobUrl: null,
+        fallbackDirect: false,
+        error: 'Missing PDF file URL.',
+      });
+      return;
+    }
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    const controller = new AbortController();
+    setPdfPreviewState({
+      key: activeFileIdForEffect,
+      loading: true,
+      blobUrl: null,
+      fallbackDirect: false,
+      error: null,
+    });
+    fetch(url, { credentials: 'include', signal: controller.signal })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const contentLen = Number(res.headers.get('content-length') || '0');
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        // Avoid buffering very large PDFs (> 50 MB) in browser memory
+        if (contentLen > 50 * 1024 * 1024 && contentType.includes('application/pdf')) {
+          if (!cancelled) {
+            setPdfPreviewState({
+              key: activeFileIdForEffect,
+              loading: false,
+              blobUrl: null,
+              fallbackDirect: true,
+              error: null,
+            });
+          }
+          return;
+        }
+        const buf = await res.arrayBuffer();
+        const header = new Uint8Array(buf.slice(0, 5));
+        const looksLikePdf =
+          contentType.includes('application/pdf') ||
+          (header.length >= 4 &&
+            header[0] === 0x25 && // %
+            header[1] === 0x50 && // P
+            header[2] === 0x44 && // D
+            header[3] === 0x46);  // F
+        if (!looksLikePdf) {
+          throw new Error('Response is not a PDF document');
+        }
+        const blob = new Blob([buf], { type: 'application/pdf' });
+        objectUrl = URL.createObjectURL(blob);
+        if (cancelled) {
+          URL.revokeObjectURL(objectUrl);
+          objectUrl = null;
+          return;
+        }
+        setPdfPreviewState({
+          key: activeFileIdForEffect,
+          loading: false,
+          blobUrl: objectUrl,
+          fallbackDirect: false,
+          error: null,
+        });
+      })
+      .catch((err) => {
+        if (cancelled || err?.name === 'AbortError') return;
+        setPdfPreviewState({
+          key: activeFileIdForEffect,
+          loading: false,
+          blobUrl: null,
+          fallbackDirect: false,
+          error: 'Could not load PDF preview. Try Download or Open PDF.',
+        });
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
     };
   }, [isOpen, isExpandedView, activeFileIdForEffect]);
 
@@ -1326,79 +1424,126 @@ export const MediaViewerModal: React.FC<MediaViewerModalProps> = ({
                     </a>
                   </div>
                 </div>
-                <iframe
-                  key={currentFile.viewUrl || currentFile.id}
-                  src={currentFile.viewUrl}
-                  title={item.caption || getMediaDisplayName(currentFile, 'PDF preview')}
-                  className="w-full flex-1 bg-white border-0"
-                />
-              </div>
-            </div>
-          ) : currentFile && isHtmlMedia(currentFile) ? (
-            <div className="relative w-full flex-1 flex flex-col items-center justify-center px-3 sm:px-14 min-h-0">
-              <div className="w-full max-w-5xl flex-1 max-h-[75vh] flex flex-col rounded-2xl overflow-hidden border border-white/15 bg-neutral-900 shadow-2xl">
-                <div className="flex items-center justify-between gap-2 px-3.5 py-2 bg-neutral-950/90 border-b border-white/10 text-xs text-white">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <FileCode2 className="w-4 h-4 text-sky-400 shrink-0" />
-                    <span className="font-semibold truncate">
-                      {getMediaDisplayName(currentFile, item.caption || 'page.html')}
-                    </span>
-                    <span className="hidden md:inline px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/25 text-sky-300 text-[10px] font-medium">
-                      Sandboxed
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1 bg-white/10 rounded-lg p-0.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setHtmlViewMode('preview')}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
-                        htmlViewMode === 'preview'
-                          ? 'bg-amber-500 text-neutral-950'
-                          : 'text-white/75 hover:text-white'
-                      }`}
-                    >
-                      <Eye className="w-3 h-3" />
-                      <span>Preview</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setHtmlViewMode('source')}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
-                        htmlViewMode === 'source'
-                          ? 'bg-amber-500 text-neutral-950'
-                          : 'text-white/75 hover:text-white'
-                      }`}
-                    >
-                      <Code2 className="w-3 h-3" />
-                      <span>Source</span>
-                    </button>
-                  </div>
-                </div>
-                {htmlDocState.loading || htmlDocState.key !== activeFileIdForEffect ? (
+                {pdfPreviewState.loading || pdfPreviewState.key !== activeFileIdForEffect ? (
                   <div className="flex-1 flex flex-col items-center justify-center gap-2 text-white/70 text-xs">
-                    <RefreshCw className="w-5 h-5 animate-spin text-sky-400" />
-                    <span>Loading HTML preview…</span>
+                    <RefreshCw className="w-5 h-5 animate-spin text-rose-400" />
+                    <span>Loading PDF preview…</span>
                   </div>
-                ) : htmlDocState.error || htmlDocState.content === null ? (
+                ) : pdfPreviewState.error ? (
                   <div className="flex-1 flex flex-col items-center justify-center gap-2 text-center px-6 text-white/75 text-sm">
                     <AlertCircle className="w-6 h-6 text-amber-400" />
-                    <p>{htmlDocState.error || 'Could not load HTML file.'}</p>
+                    <p>{pdfPreviewState.error}</p>
                   </div>
-                ) : htmlViewMode === 'preview' ? (
+                ) : (
                   <iframe
-                    key={`html-sandbox-${currentFile.id}`}
-                    sandbox=""
-                    srcDoc={htmlDocState.content}
-                    title={item.caption || getMediaDisplayName(currentFile, 'HTML preview')}
+                    key={pdfPreviewState.blobUrl || currentFile.viewUrl || currentFile.id}
+                    src={pdfPreviewState.fallbackDirect ? currentFile.viewUrl : pdfPreviewState.blobUrl || undefined}
+                    title={item.caption || getMediaDisplayName(currentFile, 'PDF preview')}
                     className="w-full flex-1 bg-white border-0"
                   />
-                ) : (
-                  <pre className="w-full flex-1 overflow-auto p-4 bg-neutral-950 text-sky-100/90 text-xs font-mono leading-relaxed whitespace-pre-wrap break-words select-text">
-                    <code>{htmlDocState.content}</code>
-                  </pre>
                 )}
               </div>
             </div>
+          ) : currentFile && isHtmlMedia(currentFile) ? (
+            (() => {
+              const htmlPreviewUrl = currentFile.viewUrl
+                ? withSandboxPreviewParam(
+                    currentFile.viewUrl,
+                    typeof window !== 'undefined' ? window.location.origin : 'http://localhost'
+                  )
+                : '';
+              return (
+                <div className="relative w-full flex-1 flex flex-col items-center justify-center px-3 sm:px-14 min-h-0">
+                  <div className="w-full max-w-5xl flex-1 max-h-[75vh] flex flex-col rounded-2xl overflow-hidden border border-white/15 bg-neutral-900 shadow-2xl">
+                    <div className="flex items-center justify-between gap-2 px-3.5 py-2 bg-neutral-950/90 border-b border-white/10 text-xs text-white">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <FileCode2 className="w-4 h-4 text-sky-400 shrink-0" />
+                        <span className="font-semibold truncate">
+                          {getMediaDisplayName(currentFile, item.caption || 'page.html')}
+                        </span>
+                        <span
+                          title="Interactive scripts run inside an isolated sandbox without access to your Nest account or cookies"
+                          className="hidden md:inline px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/25 text-sky-300 text-[10px] font-medium shrink-0"
+                        >
+                          Isolated
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {htmlPreviewUrl && (
+                          <a
+                            href={htmlPreviewUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[11px] font-medium flex items-center gap-1 transition"
+                            title="Open interactive HTML page in a new isolated tab"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span className="hidden sm:inline">Open Site</span>
+                          </a>
+                        )}
+                        <div className="flex items-center gap-1 bg-white/10 rounded-lg p-0.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setHtmlViewMode('preview')}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                              htmlViewMode === 'preview'
+                                ? 'bg-amber-500 text-neutral-950'
+                                : 'text-white/75 hover:text-white'
+                            }`}
+                          >
+                            <Eye className="w-3 h-3" />
+                            <span>Preview</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setHtmlViewMode('source')}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer ${
+                              htmlViewMode === 'source'
+                                ? 'bg-amber-500 text-neutral-950'
+                                : 'text-white/75 hover:text-white'
+                            }`}
+                          >
+                            <Code2 className="w-3 h-3" />
+                            <span>Source</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                    {htmlViewMode === 'preview' ? (
+                      htmlPreviewUrl ? (
+                        <iframe
+                          key={`html-sandbox-${currentFile.id}`}
+                          sandbox="allow-scripts allow-forms allow-modals allow-popups"
+                          referrerPolicy="no-referrer"
+                          src={htmlPreviewUrl}
+                          title={item.caption || getMediaDisplayName(currentFile, 'HTML preview')}
+                          className="w-full flex-1 bg-white border-0"
+                        />
+                      ) : (
+                        <div className="flex-1 flex flex-col items-center justify-center gap-2 text-center px-6 text-white/75 text-sm">
+                          <AlertCircle className="w-6 h-6 text-amber-400" />
+                          <p>Missing HTML file URL.</p>
+                        </div>
+                      )
+                    ) : htmlDocState.loading || htmlDocState.key !== activeFileIdForEffect ? (
+                      <div className="flex-1 flex flex-col items-center justify-center gap-2 text-white/70 text-xs">
+                        <RefreshCw className="w-5 h-5 animate-spin text-sky-400" />
+                        <span>Loading HTML source…</span>
+                      </div>
+                    ) : htmlDocState.error || htmlDocState.content === null ? (
+                      <div className="flex-1 flex flex-col items-center justify-center gap-2 text-center px-6 text-white/75 text-sm">
+                        <AlertCircle className="w-6 h-6 text-amber-400" />
+                        <p>{htmlDocState.error || 'Could not load HTML file.'}</p>
+                      </div>
+                    ) : (
+                      <pre className="w-full flex-1 overflow-auto p-4 bg-neutral-950 text-sky-100/90 text-xs font-mono leading-relaxed whitespace-pre-wrap break-words select-text">
+                        <code>{htmlDocState.content}</code>
+                      </pre>
+                    )}
+                  </div>
+                </div>
+              );
+            })()
           ) : (
             <div
               ref={imageViewportRef}

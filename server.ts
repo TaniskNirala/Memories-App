@@ -27,6 +27,7 @@ import {
   corsMiddleware,
   securityHeaders,
   setContentHeadersForMedia,
+  isInteractiveHtmlRequest,
   resolveDownloadDisposition,
 } from './server/security/http.ts';
 import { MIME_BY_EXT, isAllowedMediaName, isDocumentName } from './server/security/media.ts';
@@ -409,7 +410,7 @@ export async function createApp(options: CreateAppOptions = {}) {
             // ignore
           }
           if (diskPath) {
-            setContentHeadersForMedia(res, diskPath);
+            setContentHeadersForMedia(res, diskPath, { interactiveHtml: isInteractiveHtmlRequest(req) });
             if (await maybeServeConverted(key, req, res, diskPath)) return;
           }
         }
@@ -428,8 +429,10 @@ export async function createApp(options: CreateAppOptions = {}) {
         const knownMime = MIME_BY_EXT[path.extname(filePath).toLowerCase()];
         if (knownMime) res.setHeader('Content-Type', knownMime);
         res.setHeader('Cache-Control', 'private, max-age=3600');
-        setContentHeadersForMedia(res, filePath);
         const reqObj = (res as any).req as express.Request | undefined;
+        setContentHeadersForMedia(res, filePath, {
+          interactiveHtml: reqObj ? isInteractiveHtmlRequest(reqObj) : false,
+        });
         res.setHeader(
           'Content-Disposition',
           reqObj ? resolveDownloadDisposition(reqObj, path.basename(filePath)).header : 'inline'
@@ -448,7 +451,7 @@ export async function createApp(options: CreateAppOptions = {}) {
       const rawName = String(req.params.fileName || req.query.name || `media_${msgId}.bin`);
       const storageKey = `tgmsg:${msgId}/${rawName}`;
 
-      setContentHeadersForMedia(res, rawName);
+      setContentHeadersForMedia(res, rawName, { interactiveHtml: isInteractiveHtmlRequest(req) });
 
       // Convert non-web images, videos, and audio on the fly (cached on disk)
       if (await maybeServeConverted(storageKey, req, res)) return;
@@ -481,7 +484,7 @@ export async function createApp(options: CreateAppOptions = {}) {
       const rawName = String(req.params.fileName || req.query.name || 'media.bin');
       const storageKey = `tgparts:${manifestId}/${rawName}`;
 
-      setContentHeadersForMedia(res, rawName);
+      setContentHeadersForMedia(res, rawName, { interactiveHtml: isInteractiveHtmlRequest(req) });
 
       if (await maybeServeConverted(storageKey, req, res)) return;
 
@@ -525,8 +528,8 @@ export async function createApp(options: CreateAppOptions = {}) {
         return res.status(400).json({ error: 'Invalid key' });
       }
 
-      // Apply safe headers based on file type (PDF omits sandbox so built-in viewer works; HTML keeps strict sandbox CSP)
-      setContentHeadersForMedia(res, cleanKey);
+      // Apply safe headers based on file type (PDF omits sandbox; HTML defaults strictly locked, ?sandbox=1 allows isolated scripts)
+      setContentHeadersForMedia(res, cleanKey, { interactiveHtml: isInteractiveHtmlRequest(req) });
 
       // Serve already-cached or clearly non-web formats (HEIC, TIFF, RAW, MKV, AVI, AMR…) or `?compat=1`
       if (await maybeServeConverted(cleanKey, req, res)) return;
@@ -801,7 +804,16 @@ async function startServer() {
 
   if (shouldServeStaticDist(hasDist)) {
     logger.info('Serving production static build from dist/');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (base === 'sw.js' || base === 'registerSW.js' || base === 'manifest.webmanifest') {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
       res.sendFile(distIndexHtml);
     });

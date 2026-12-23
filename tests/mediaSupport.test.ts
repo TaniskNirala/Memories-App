@@ -15,6 +15,7 @@ import {
 import {
   formatContentDisposition,
   sanitizeDownloadFileName,
+  setContentHeadersForMedia,
 } from '../server/security/http.ts';
 import {
   isPdfMedia,
@@ -25,6 +26,7 @@ import {
   getMediaDisplayName,
   deriveDownloadFilename,
   withDownloadParam,
+  withSandboxPreviewParam,
 } from '../src/utils/mediaTypes.ts';
 import { inferMediaFileType } from '../src/utils/uploadQueue.ts';
 import { isLivePhotoMedia } from '../src/utils/livePhoto.ts';
@@ -130,4 +132,35 @@ test('client mediaTypes helpers classify documents and build clean download URLs
 
   const dl = withDownloadParam('/api/storage/view?key=posts%2Fu1%2Fpic.jpg', 'Trip Photo.jpg', 'https://example.com');
   assert.equal(dl, '/api/storage/view?key=posts%2Fu1%2Fpic.jpg&download=1&name=Trip+Photo.jpg');
+
+  const previewUrl = withSandboxPreviewParam('/api/storage/view?key=posts%2Fu1%2Fsite.html&download=1', 'https://example.com');
+  assert.equal(previewUrl, '/api/storage/view?key=posts%2Fu1%2Fsite.html&sandbox=1');
+
+  const mockRes = () => {
+    const headers: Record<string, string> = {};
+    return {
+      headers,
+      setHeader(k: string, v: string) {
+        headers[k.toLowerCase()] = v;
+      },
+      removeHeader(k: string) {
+        delete headers[k.toLowerCase()];
+      },
+    } as any;
+  };
+  const htmlDefault = mockRes();
+  setContentHeadersForMedia(htmlDefault, 'site.html');
+  assert.ok(htmlDefault.headers['content-security-policy'].includes("default-src 'none'"));
+  assert.ok(!htmlDefault.headers['content-security-policy'].includes('allow-scripts'));
+
+  const htmlInteractive = mockRes();
+  setContentHeadersForMedia(htmlInteractive, 'site.html', { interactiveHtml: true });
+  assert.ok(htmlInteractive.headers['content-security-policy'].includes('sandbox allow-scripts'));
+  assert.ok(!htmlInteractive.headers['content-security-policy'].includes('allow-same-origin'));
+  assert.ok(!htmlInteractive.headers['content-security-policy'].includes('allow-top-navigation'));
+
+  const imgAttempt = mockRes();
+  setContentHeadersForMedia(imgAttempt, 'pic.jpg', { interactiveHtml: true });
+  assert.ok(imgAttempt.headers['content-security-policy'].includes("default-src 'none'"));
+  assert.ok(!imgAttempt.headers['content-security-policy'].includes('allow-scripts'));
 });

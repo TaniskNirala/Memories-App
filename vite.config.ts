@@ -35,6 +35,11 @@ export default defineConfig(() => {
             },
           ],
         },
+        workbox: {
+          navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//],
+          skipWaiting: true,
+          clientsClaim: true,
+        },
         devOptions: {
           enabled: false,
         },
